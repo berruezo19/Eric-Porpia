@@ -807,6 +807,13 @@ async function startCam() {
   hBtn();
 
   const floorPt = (v) => { if (!v || v.z > -0.05) return null; const t = camH / -v.z; return { x: v.x * t, y: -v.y * t }; };
+  // Dónde estás tú dentro de la habitación (S) y el giro acumulado de la brújula (th).
+  // Al moverte, apuntas a esquinas ya marcadas y se recalculan (como hacen los topógrafos).
+  const st = { S: { x: 0, y: 0 }, th: 0 };
+  let reloc = null; // { refs: [índices de esquinas de referencia], meas: [medidas] }
+  const rot = (q, t) => ({ x: q.x * Math.cos(t) - q.y * Math.sin(t), y: q.x * Math.sin(t) + q.y * Math.cos(t) });
+  const toRoom = (q) => add(st.S, rot(q, st.th));
+  const toLocal = (p) => rot(sub(p, st.S), -st.th);
   function snapPt(p) {
     if (!$('#camSnap').checked || pts.length < 2) return p;
     const a = pts[pts.length - 2], b = pts[pts.length - 1];
@@ -816,7 +823,7 @@ async function startCam() {
     if (Math.abs(rel - tg) > 0.3) return p;
     return { x: b.x + Math.cos(prev + tg) * L, y: b.y + Math.sin(prev + tg) * L };
   }
-  const nearFirst = (p) => pts.length >= 3 && len(sub(p, pts[0])) < Math.max(0.25, len(pts[0]) * 0.1);
+  const nearFirst = (p) => pts.length >= 3 && len(sub(p, pts[0])) < Math.max(0.25, len(sub(pts[0], st.S)) * 0.1);
 
   const onOri = (e) => {
     if (e.beta == null) return;
@@ -901,7 +908,8 @@ async function startCam() {
     let dx = off.x / F, dy = -off.y / F, dz = -1; const l = Math.hypot(dx, dy, dz); dx /= l; dy /= l; dz /= l;
     return { x: Mx[0] * dx + Mx[1] * dy + Mx[2] * dz, y: Mx[3] * dx + Mx[4] * dy + Mx[5] * dz, z: Mx[6] * dx + Mx[7] * dy + Mx[8] * dz };
   }
-  function current() { const r = snapOff && M ? rayFrom(M, snapOff) : ray; const p = floorPt(r); return p && snapPt(p); }
+  function localNow() { const r = snapOff && M ? rayFrom(M, snapOff) : ray; return floorPt(r); }
+  function current() { if (reloc) return null; const l = localNow(); return l && snapPt(toRoom(l)); }
 
   // ---- Detección automática de esquinas en la imagen (detector de Harris) alrededor de la cruz.
   // Busca el punto donde se cruzan líneas (pared con pared y con el suelo) y lleva el círculo ahí.
@@ -957,33 +965,40 @@ async function startCam() {
     window.__planoarSnap = snapOff; // para pruebas
   }
   function update() {
+    if (reloc) { $('#camDist').textContent = ''; drawMap(null); return; }
     const p = current();
     if (!p) { $('#camDist').textContent = ''; if (ray) msg('Inclina el móvil hacia el suelo'); drawMap(null); return; }
     if (closed) $('#camDist').textContent = '';
     else if (pts.length) $('#camDist').textContent = fmt(len(sub(p, pts[pts.length - 1]))) + (nearFirst(p) ? ' · cerrar' : snapOff ? ' 🧲' : '');
-    else $('#camDist').textContent = 'a ' + fmt(len(p)) + ' de ti';
+    else $('#camDist').textContent = 'a ' + fmt(len(sub(p, st.S))) + ' de ti';
     // con la esquina muy lejos el ángulo es muy tumbado y un pequeño temblor da mucho error
-    const far = !closed && len(p) / camH > 2.4;
+    const far = !closed && len(sub(p, st.S)) / camH > 2.4;
     $('#camDist').style.color = far ? '#ffb02e' : '';
-    if (far && !busy && performance.now() > holdMsg) msg('⚠️ Esquina lejos: la medida será menos precisa. Si puedes, acércate al centro.');
+    if (far && !busy && performance.now() > holdMsg) msg('⚠️ Esquina lejos: será menos precisa. Acércate y usa 🚶 Moverme.');
     drawMap(p);
   }
   function drawMap(p) {
     const c = $('#camMap'), g = c.getContext('2d'), W = c.width;
     g.clearRect(0, 0, W, W);
-    const all = [...pts, ...(p ? [p] : []), { x: 0, y: 0 }];
-    const R = Math.max(2, ...all.map((q) => Math.max(Math.abs(q.x), Math.abs(q.y)))) * 1.15, k = W / 2 / R;
-    const S = (q) => [W / 2 + q.x * k, W / 2 + q.y * k];
-    g.fillStyle = '#ffd33d'; g.beginPath(); g.arc(W / 2, W / 2, 6, 0, 7); g.fill(); // tú
+    const all = [...pts, ...(p ? [p] : []), st.S];
+    const xs = all.map((q) => q.x), ys = all.map((q) => q.y);
+    const cx = (Math.min(...xs) + Math.max(...xs)) / 2, cy = (Math.min(...ys) + Math.max(...ys)) / 2;
+    const R = Math.max(2, ...all.map((q) => Math.max(Math.abs(q.x - cx), Math.abs(q.y - cy)))) * 1.15, k = W / 2 / R;
+    const S = (q) => [W / 2 + (q.x - cx) * k, W / 2 + (q.y - cy) * k];
+    if (!reloc) { g.fillStyle = '#ffd33d'; g.beginPath(); g.arc(...S(st.S), 7, 0, 7); g.fill(); } // tú
     g.strokeStyle = '#fff'; g.lineWidth = 4; g.beginPath();
     pts.forEach((q, i) => (i ? g.lineTo(...S(q)) : g.moveTo(...S(q)))); if (closed) g.closePath(); g.stroke();
     if (p && pts.length && !closed) { g.setLineDash([8, 6]); g.strokeStyle = '#ffd33d'; g.beginPath(); g.moveTo(...S(pts[pts.length - 1])); g.lineTo(...S(p)); g.stroke(); g.setLineDash([]); }
-    g.fillStyle = '#1f6feb'; pts.forEach((q) => { g.beginPath(); g.arc(...S(q), 7, 0, 7); g.fill(); });
+    pts.forEach((q, i) => { // en "Moverme", la esquina a la que apuntar va en naranja
+      const ref = reloc && reloc.refs[reloc.meas.length] === i;
+      g.fillStyle = ref ? '#ff8a00' : '#1f6feb'; g.beginPath(); g.arc(...S(q), ref ? 12 : 7, 0, 7); g.fill();
+      if (ref) { g.fillStyle = '#fff'; g.font = 'bold 16px system-ui'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(String(i + 1), ...S(q)); }
+    });
     if (p && !closed) { g.fillStyle = '#ffd33d'; g.beginPath(); g.arc(...S(p), 5, 0, 7); g.fill(); }
   }
   // ---- capa de realidad aumentada: proyecta el suelo y las paredes sobre la imagen de la cámara
   const cv = $('#camAR'), g = cv.getContext('2d');
-  const E = (p, z = 0) => [p.x, -p.y, z]; // plano → Tierra
+  const E = (p, z = 0) => { const q = toLocal(p); return [q.x, -q.y, z]; }; // plano → Tierra (desde donde estás)
   function toDev(P) { // Tierra → coordenadas del móvil (x derecha, y arriba, z hacia ti)
     const w = [P[0], P[1], P[2] - camH];
     return [M[0] * w[0] + M[3] * w[1] + M[6] * w[2], M[1] * w[0] + M[4] * w[1] + M[7] * w[2], M[2] * w[0] + M[5] * w[1] + M[8] * w[2]];
@@ -1040,6 +1055,7 @@ async function startCam() {
     const scale = Math.max(cw / vw, ch / vh); // la imagen se recorta para llenar la pantalla (object-fit: cover)
     F = (Math.max(vw, vh) / 2 / Math.tan((camFov * Math.PI) / 360)) * scale;
     if (performance.now() - lastDetect > 90) { lastDetect = performance.now(); detectCorner(); }
+    if (reloc) return; // mientras te recolocas no sabemos dónde estás: no dibujamos nada
     const tgt = current();
     const ring = (c, rad) => Array.from({ length: 28 }, (_, i) => E({ x: c.x + rad * Math.cos(i / 28 * 2 * Math.PI), y: c.y + rad * Math.sin(i / 28 * 2 * Math.PI) }));
     // suelo de la habitación cerrada
@@ -1082,17 +1098,49 @@ async function startCam() {
     return rayFrom(Ma, snapOff || { x: 0, y: 0 });
   };
   $('#camAdd').onclick = async () => {
-    if (closed || busy || !current()) return;
+    if (closed || busy || !localNow()) return;
     // medio segundo de lecturas con el móvil quieto: mucho más preciso que una sola
     busy = true; $('#camAdd').disabled = true; const t0 = performance.now() + 150;
     msg('Quieto… midiendo'); await new Promise((res) => setTimeout(res, 650));
     busy = false; $('#camAdd').disabled = false;
-    const fp = floorPt(avgRay(t0)); if (!fp) return; const p = snapPt(fp);
+    const fp = floorPt(avgRay(t0)); if (!fp) return;
+    if (reloc) { relocMeasure(fp); return; }
+    const p = snapPt(toRoom(fp));
     if (nearFirst(p)) { closed = true; msg('Habitación cerrada ✓ Pulsa ✓ para guardarla'); update(); btns(); return; }
     pts.push(p); navigator.vibrate?.(30); btns(); update();
-    msg(pts.length === 1 ? 'Sin moverte del sitio, apunta a la siguiente esquina (en orden)' : 'Sigue con la siguiente esquina. Vuelve a la primera para cerrar.');
+    msg(pts.length === 1 ? 'Apunta a la siguiente esquina (en orden). Si queda lejos o tapada: 🚶 Moverme' : 'Sigue con la siguiente esquina. Vuelve a la primera para cerrar.');
   };
-  $('#camUndo').onclick = () => { if (closed) closed = false; else pts.pop(); btns(); update(); };
+  function relocMeasure(v) {
+    reloc.meas.push(v);
+    if (reloc.meas.length === 1) {
+      st.S = sub(pts[reloc.refs[0]], rot(v, st.th));
+      if (reloc.refs.length > 1) {
+        msg(`✓ Situado. Para más precisión apunta también a la esquina ${reloc.refs[1] + 1} (naranja en el mapa) y pulsa ＋, o pulsa 🚶 Listo`);
+        $('#camMove').textContent = '🚶 Listo'; holdMsg = performance.now() + 60000; update(); return;
+      }
+    } else {
+      const [ia, ib] = reloc.refs, [va, vb] = reloc.meas, Pa = pts[ia], Pb = pts[ib];
+      const dReal = len(sub(Pb, Pa)), dMed = len(sub(vb, va));
+      if (dReal > 0.6 && Math.abs(dMed / dReal - 1) < 0.25) { // corrige también el giro de la brújula
+        st.th = Math.atan2(Pb.y - Pa.y, Pb.x - Pa.x) - Math.atan2(vb.y - va.y, vb.x - va.x);
+        st.S = mul(add(sub(Pa, rot(va, st.th)), sub(Pb, rot(vb, st.th))), 0.5);
+      } else { endReloc('⚠️ Esa segunda esquina no cuadra; me quedo con la primera. Sigue marcando esquinas.'); return; }
+    }
+    endReloc('✓ Ya sé dónde estás. Sigue marcando esquinas.');
+  }
+  function endReloc(text) {
+    reloc = null; $('#camMove').textContent = '🚶 Moverme'; holdMsg = 0; msg(text); holdMsg = performance.now() + 4000; update();
+  }
+  $('#camMove').onclick = () => {
+    if (reloc) { endReloc(reloc.meas.length ? '✓ Ya sé dónde estás. Sigue marcando esquinas.' : 'Cancelado.'); return; }
+    if (!pts.length || closed) { msg(closed ? 'La habitación ya está cerrada.' : 'Primero marca al menos una esquina desde aquí.'); return; }
+    const n = pts.length;
+    reloc = { refs: n >= 2 ? [n - 1, n - 2] : [n - 1], meas: [] };
+    $('#camMove').textContent = '🚶 Cancelar';
+    msg(`Ve a tu nuevo sitio (con el móvil a la misma altura). Desde allí apunta a la esquina ${n} (naranja en el mapa) y pulsa ＋`);
+    holdMsg = performance.now() + 60000; update();
+  };
+  $('#camUndo').onclick = () => { if (reloc) { endReloc('Cancelado.'); return; } if (closed) closed = false; else pts.pop(); btns(); update(); };
   $('#camHeight').onclick = async () => {
     const ok = await openDlg('Altura del móvil', `<p class="muted">Distancia del suelo a la cámara mientras escaneas. Sostén el móvil siempre a la misma altura (p. ej. a la altura del pecho).</p>
       <label>Altura del móvil (m) <input id="dH" type="number" step="0.01" value="${camH.toFixed(2)}"></label>
