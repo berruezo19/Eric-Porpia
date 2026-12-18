@@ -790,6 +790,9 @@ async function startCam() {
   if (typeof DeviceOrientationEvent !== 'undefined' && DeviceOrientationEvent.requestPermission) {
     try { await DeviceOrientationEvent.requestPermission(); } catch { /* si se deniega, avisamos más abajo */ }
   }
+  if (typeof DeviceMotionEvent !== 'undefined' && DeviceMotionEvent.requestPermission) {
+    try { await DeviceMotionEvent.requestPermission(); } catch { /* sin acelerómetro: queda la calibración manual */ }
+  }
   // 2) cámara trasera
   let stream;
   try { stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false }); }
@@ -818,7 +821,7 @@ async function startCam() {
   const onOri = (e) => {
     if (e.beta == null) return;
     got = true;
-    const m = rotMat(e.alpha || 0, e.beta, e.gamma || 0);
+    const m = rotMat(e.alpha || 0, e.beta, e.gamma || 0); Mraw = m; oriBeta = e.beta; oriGamma = e.gamma || 0;
     // suavizado para que la imagen no tiemble
     M = M ? M.map((x, i) => x * 0.6 + m[i] * 0.4) : m;
     const tNow = performance.now(); raw.push({ t: tNow, v: { x: -m[2], y: -m[5], z: -m[8] } });
@@ -828,6 +831,69 @@ async function startCam() {
     update();
   };
   window.addEventListener('deviceorientation', onOri);
+
+  // ---- Medir la altura del móvil SOLO con el acelerómetro:
+  // el móvil empieza tumbado en el suelo, lo levantas hasta donde lo vas a sostener y se integra
+  // la aceleración vertical dos veces. Como empieza y acaba quieto (velocidad 0) se corrige la deriva.
+  let Mraw = null, oriBeta = 0, oriGamma = 0;
+  const lift = { state: 'idle', still: 0, lastT: 0, samples: [], moved: false };
+  const vertAcc = (e) => { // aceleración vertical (sin gravedad) en m/s²
+    const a = e.acceleration; if (!a || a.x == null || !Mraw) return null;
+    return Mraw[6] * a.x + Mraw[7] * a.y + Mraw[8] * a.z;
+  };
+  let holdMsg = 0;
+  function liftMsg(t) { msg(t); holdMsg = performance.now() + 5000; }
+  const onMotion = (e) => {
+    if (lift.state === 'idle') return;
+    const t = e.timeStamp || performance.now(), dt = lift.lastT ? Math.min(Math.max((t - lift.lastT) / 1000, 0), 0.05) : 0; lift.lastT = t;
+    const az = vertAcc(e); if (az == null) return;
+    const a = e.acceleration, mag = Math.hypot(a.x || 0, a.y || 0, a.z || 0);
+    const quiet = mag < 0.25;
+    lift.still = quiet ? lift.still + dt : 0;
+    if (lift.state === 'floor') {
+      const flat = Math.abs(oriBeta) < 25 && Math.abs(oriGamma) < 25;
+      if (flat && lift.still > 0.8) {
+        lift.state = 'ready'; lift.samples = []; lift.moved = false; navigator.vibrate?.(60); beep();
+        liftMsg('✓ Ahora levántalo despacio hasta donde lo vas a sostener para escanear… y déjalo quieto');
+      }
+    } else if (lift.state === 'ready' || lift.state === 'lifting') {
+      if (lift.state === 'ready' && Math.abs(az) > 0.35) { lift.state = 'lifting'; lift.samples = [{ dt: 0, az: 0 }]; }
+      if (lift.state === 'lifting') {
+        lift.samples.push({ dt, az });
+        const dur = lift.samples.reduce((s, q) => s + q.dt, 0);
+        if (dur > 0.5) lift.moved = true;
+        if (lift.moved && lift.still > 0.6) finishLift();
+        if (dur > 12) { lift.state = 'idle'; liftMsg('No se detectó bien. Vuelve a pulsar 📏 Medir altura.'); }
+      }
+    }
+  };
+  window.addEventListener('devicemotion', onMotion);
+  function finishLift() {
+    lift.state = 'idle';
+    const S = lift.samples;
+    // velocidad (trapecios) y corrección de deriva: al final la velocidad debe ser 0
+    let v = 0, T = 0; const vs = [0], ts = [0];
+    for (let i = 1; i < S.length; i++) { v += ((S[i].az + S[i - 1].az) / 2) * S[i].dt; T += S[i].dt; vs.push(v); ts.push(T); }
+    let h = 0;
+    for (let i = 1; i < vs.length; i++) {
+      const v0 = vs[i - 1] - vs[vs.length - 1] * (ts[i - 1] / T), v1 = vs[i] - vs[vs.length - 1] * (ts[i] / T);
+      h += ((v0 + v1) / 2) * S[i].dt;
+    }
+    h = Math.abs(h); // algunos navegadores dan el signo invertido
+    if (!(h > 0.4 && h < 2.3)) { liftMsg(`No me salió bien (${fmt(Math.abs(h))}). Repite: 📏 Medir altura.`); return; }
+    camH = h; localStorage.setItem('planoar.camH', camH); localStorage.setItem('planoar.camCal', '1');
+    $('#camAuto').classList.remove('pulse'); hBtn(); update();
+    liftMsg(`✓ Altura medida: ${fmt(h)}. Mantén el móvil a esa altura y marca cada esquina con ＋`);
+  }
+  function beep() {
+    try { const ac = new (window.AudioContext || window.webkitAudioContext)(), o = ac.createOscillator(), g = ac.createGain();
+      o.frequency.value = 880; g.gain.value = 0.15; o.connect(g); g.connect(ac.destination); o.start(); o.stop(ac.currentTime + 0.15); } catch {}
+  }
+  $('#camAuto').onclick = () => {
+    lift.state = 'floor'; lift.still = 0; lift.lastT = 0;
+    liftMsg('📏 Deja el móvil tumbado en el suelo, con la pantalla hacia arriba, a tus pies. Espera el pitido.');
+  };
+  window.__planoarLift = lift; // para pruebas
   setTimeout(() => { if (!got) msg('⚠️ No llegan datos de los sensores. Cierra (✕) y vuelve a pulsar Escanear aceptando el permiso de “movimiento y orientación”. Si lo denegaste: borra los datos de la web en Ajustes › Safari › Avanzado.'); }, 2500);
 
   function current() { const p = floorPt(ray); return p && snapPt(p); }
@@ -840,7 +906,7 @@ async function startCam() {
     // con la esquina muy lejos el ángulo es muy tumbado y un pequeño temblor da mucho error
     const far = !closed && len(p) / camH > 2.4;
     $('#camDist').style.color = far ? '#ffb02e' : '';
-    if (far && !busy) msg('⚠️ Esquina lejos: la medida será menos precisa. Si puedes, acércate al centro.');
+    if (far && !busy && performance.now() > holdMsg) msg('⚠️ Esquina lejos: la medida será menos precisa. Si puedes, acércate al centro.');
     drawMap(p);
   }
   function drawMap(p) {
@@ -980,11 +1046,11 @@ async function startCam() {
       <label>Distancia real hasta ese punto (m) <input id="dD" type="number" step="0.01" value="2.00"></label>`, 'Calibrar');
     if (!ok || !(num('#dD') > 0.2)) return;
     camH = num('#dD') * -v.z / Math.hypot(v.x, v.y); localStorage.setItem('planoar.camH', camH);
-    localStorage.setItem('planoar.camCal', '1'); $('#camCal').classList.remove('pulse');
+    localStorage.setItem('planoar.camCal', '1'); $('#camAuto').classList.remove('pulse');
     msg('✓ Calibrado. Quieto en el centro, marca cada esquina con ＋'); hBtn(); update();
   };
   function stop() {
-    window.removeEventListener('deviceorientation', onOri); cancelAnimationFrame(raf);
+    window.removeEventListener('deviceorientation', onOri); window.removeEventListener('devicemotion', onMotion); cancelAnimationFrame(raf);
     stream.getTracks().forEach((t) => t.stop()); video.srcObject = null; ov.hidden = true;
   }
   $('#camExit').onclick = stop;
@@ -1008,9 +1074,9 @@ async function startCam() {
   btns();
   update();
   const calibrated = localStorage.getItem('planoar.camCal');
-  $('#camCal').classList.toggle('pulse', !calibrated);
+  $('#camAuto').classList.toggle('pulse', !calibrated);
   msg(calibrated ? 'Quédate en el centro de la habitación. Pon el círculo en una esquina del suelo y pulsa ＋'
-    : 'Primero pulsa 🎯 Calibrar: así las medidas salen bien. Después, quieto en el centro, marca cada esquina con ＋');
+    : 'Primero pulsa 📏 Medir altura (la app la mide sola). Después, quieto en el centro, marca cada esquina con ＋');
 }
 
 // ---------------------------------------------------------------- PWA
