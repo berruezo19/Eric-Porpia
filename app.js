@@ -70,7 +70,8 @@ let arSupported = false;
 (async () => {
   const st = $('#arStatus');
   try { arSupported = !!(navigator.xr && await navigator.xr.isSessionSupported('immersive-ar')); } catch { arSupported = false; }
-  if (arSupported) { st.textContent = '✅ Tu móvil admite escaneo con cámara (realidad aumentada).'; }
+  if (window.planoarNative?.lidar) { st.textContent = '✅ Escáner LiDAR activado: recorre la habitación y detecta paredes, puertas y ventanas solo.'; }
+  else if (arSupported) { st.textContent = '✅ Tu móvil admite escaneo con cámara (realidad aumentada).'; }
   else {
     st.classList.add('warn');
     st.innerHTML = !window.isSecureContext
@@ -363,7 +364,33 @@ $('#toolRect').onclick = async () => {
 };
 $('#toolDraw').onclick = () => { mode = mode === 'draw' ? 'select' : 'draw'; drawPts = []; sel = null; cursor = null; render(); };
 $('#toolSummary').onclick = () => showSummary();
-$('#toolScan').onclick = () => startAR();
+$('#toolScan').onclick = () => {
+  // dentro de la app de iPhone con LiDAR: escáner nativo de Apple (RoomPlan)
+  if (window.planoarNative?.lidar && window.webkit?.messageHandlers?.planoar) { window.webkit.messageHandlers.planoar.postMessage({ cmd: 'scan' }); return; }
+  startAR();
+};
+// Recibe habitaciones escaneadas por la app nativa (LiDAR)
+window.planoarReceiveScan = (data) => {
+  if (!project || !data || !Array.isArray(data.rooms)) return;
+  let added = 0;
+  for (const src of data.rooms) {
+    let pts = (src.pts || []).map((p) => ({ x: +p.x, y: +p.y }));
+    if (pts.length < 3) continue;
+    const n = pts.length, lens = pts.map((p, i) => len(sub(pts[(i + 1) % n], p)));
+    let ops = (src.openings || []).filter((o) => o.wall >= 0 && o.wall < n && o.width > 0);
+    if (signedArea(pts) < 0) { // misma orientación que el resto del plano (reindexa paredes)
+      ops = ops.map((o) => ({ ...o, wall: (((n - 2 - o.wall) % n) + n) % n, t: lens[o.wall] - o.t }));
+      pts.reverse();
+    }
+    const minX = Math.min(...pts.map((p) => p.x)), minY = Math.min(...pts.map((p) => p.y)), o = freeSpot(0);
+    const r = newRoom(pts.map((p) => ({ x: p.x - minX + o.x, y: p.y - minY + o.y })), src.name);
+    r.height = +src.height || 2.5;
+    r.openings = ops.map((q) => ({ type: q.type === 'window' ? 'window' : 'door', wall: q.wall, t: +q.t, width: Math.round(q.width * 100) / 100 }));
+    added++;
+  }
+  if (!added) { alert('El escaneo no tenía un contorno de habitación válido. Prueba a recorrer todas las paredes.'); return; }
+  touch(); fit(); render();
+};
 
 async function addByLength() {
   if (!drawPts.length) { drawPts.push(freeSpot(0)); }

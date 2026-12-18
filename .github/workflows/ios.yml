@@ -1,0 +1,22 @@
+name: Compilar app iPhone
+
+on:
+  push:
+    paths:
+      - "ios/**"
+      - ".github/workflows/ios.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Versión de Xcode
+        run: xcodebuild -version
+      - name: Compilar (sin firmar, solo para comprobar que el código compila)
+        working-directory: ios
+        run: |
+          xcodebuild -project PlanoAR.xcodeproj -target PlanoAR -sdk iphoneos -configuration Debug \
+            CODE_SIGNING_ALLOWED=NO build 2>&1 | tee build.log | grep -E "error:|warning:|BUILD" || true
+          grep -q "BUILD SUCCEEDED" build.log
