@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1f6feb">
+<title>PlanoAR – Planos con la cámara</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<!-- ============ INICIO ============ -->
+<section id="home" class="screen">
+  <header class="bar">
+    <h1>📐 PlanoAR</h1>
+  </header>
+  <div class="home-body">
+    <p class="muted">Escanea habitaciones con la cámara del móvil o dibújalas a mano, y obtén el plano con medidas, superficies y puertas/ventanas.</p>
+    <div id="arStatus" class="notice"></div>
+    <button id="newProject" class="btn primary big">＋ Nuevo proyecto</button>
+    <h2>Mis proyectos</h2>
+    <ul id="projectList" class="list"></ul>
+    <label class="btn ghost">Importar proyecto (.json)<input id="importFile" type="file" accept=".json,application/json" hidden></label>
+  </div>
+</section>
+
+<!-- ============ EDITOR ============ -->
+<section id="editor" class="screen" hidden>
+  <header class="bar">
+    <button id="backHome" class="icon-btn" title="Volver">‹</button>
+    <input id="projectName" class="title-input" value="">
+    <button id="menuBtn" class="icon-btn" title="Exportar">⋯</button>
+  </header>
+  <div id="menu" class="menu" hidden>
+    <button data-act="summary">📊 Resumen de superficies</button>
+    <button data-act="png">🖼️ Exportar imagen (PNG)</button>
+    <button data-act="svg">📄 Exportar vectorial (SVG)</button>
+    <button data-act="print">🖨️ Imprimir / PDF</button>
+    <button data-act="json">💾 Guardar copia (.json)</button>
+    <button data-act="fit">🔍 Encuadrar plano</button>
+  </div>
+
+  <div id="canvasWrap">
+    <svg id="plan" xmlns="http://www.w3.org/2000/svg"></svg>
+    <div id="hint" class="hint"></div>
+  </div>
+
+  <!-- panel contextual -->
+  <div id="ctx" class="ctx" hidden></div>
+
+  <nav class="toolbar" id="mainTools">
+    <button id="toolScan" class="tool"><span>📷</span>Escanear</button>
+    <button id="toolDraw" class="tool"><span>✏️</span>Dibujar</button>
+    <button id="toolRect" class="tool"><span>▭</span>Rectángulo</button>
+    <button id="toolSummary" class="tool"><span>📊</span>Resumen</button>
+  </nav>
+</section>
+
+<!-- ============ AR ============ -->
+<div id="arOverlay" hidden>
+  <div class="ar-top">
+    <div id="arMsg" class="ar-msg">Mueve el móvil despacio apuntando al suelo…</div>
+    <div id="arDist" class="ar-dist"></div>
+  </div>
+  <div class="ar-opts">
+    <label><input type="checkbox" id="arSnap" checked> Ángulos rectos</label>
+  </div>
+  <div class="ar-bottom">
+    <button id="arUndo" class="ar-btn small">↶</button>
+    <button id="arAdd" class="ar-btn add">＋</button>
+    <button id="arClose" class="ar-btn small">✓</button>
+  </div>
+  <button id="arExit" class="ar-exit">✕</button>
+</div>
+
+<!-- ============ DIÁLOGOS ============ -->
+<dialog id="dlg">
+  <form method="dialog" id="dlgForm">
+    <h3 id="dlgTitle"></h3>
+    <div id="dlgBody"></div>
+    <menu>
+      <button value="cancel" class="btn ghost">Cancelar</button>
+      <button value="ok" id="dlgOk" class="btn primary">Aceptar</button>
+    </menu>
+  </form>
+</dialog>
+
+<div id="printArea"></div>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,1 +1,12 @@
-# Eric-Porpia
+# PlanoAR
+
+App web (PWA) para hacer planos de viviendas con el móvil, al estilo de magicplan.
+
+- **Escanear**: usa la cámara + realidad aumentada (WebXR/ARCore) para marcar las esquinas de cada habitación en el suelo. Funciona en **Chrome para Android** abriendo la app por **https**.
+- **Dibujar / Rectángulo**: crea habitaciones a mano o introduciendo medidas (útil en iPhone, donde Safari aún no admite WebXR).
+- Editar paredes (longitud, dividir), mover esquinas y habitaciones (con imán entre ellas), puertas y ventanas.
+- Resumen de superficies de suelo, paredes y volumen.
+- Exportar PNG, SVG, PDF (imprimir) y JSON. Los proyectos se guardan en el propio móvil.
+
+Para probarla en local: `python3 -m http.server` en esta carpeta y abrir `http://localhost:8000`.
+Para usar la cámara desde el móvil hay que publicarla en un sitio con https (p. ej. GitHub Pages).

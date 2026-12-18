@@ -1,0 +1,716 @@
+// PlanoAR — escáner de habitaciones con WebXR + editor de planos
+import * as THREE from './vendor/three.module.min.js';
+
+const $ = (s) => document.querySelector(s);
+const uid = () => Math.random().toString(36).slice(2, 10);
+const fmt = (m) => m.toFixed(2).replace('.', ',') + ' m';
+const fmt2 = (m2) => m2.toFixed(2).replace('.', ',') + ' m²';
+const DOOR_H = 2.1, WIN_H = 1.2, WALL_T = 0.1, GRID = 0.05;
+
+// ---------------------------------------------------------------- almacenamiento
+const KEY = 'planoar.v1';
+let state = (() => { try { return JSON.parse(localStorage.getItem(KEY)) || { projects: [] }; } catch { return { projects: [] }; } })();
+const save = () => localStorage.setItem(KEY, JSON.stringify(state));
+let project = null;
+
+// ---------------------------------------------------------------- geometría
+const sub = (a, b) => ({ x: a.x - b.x, y: a.y - b.y });
+const add = (a, b) => ({ x: a.x + b.x, y: a.y + b.y });
+const mul = (a, k) => ({ x: a.x * k, y: a.y * k });
+const len = (a) => Math.hypot(a.x, a.y);
+const norm = (a) => { const l = len(a) || 1; return { x: a.x / l, y: a.y / l }; };
+const snap = (v, g = GRID) => Math.round(v / g) * g;
+
+function signedArea(pts) {
+  let a = 0;
+  for (let i = 0; i < pts.length; i++) { const p = pts[i], q = pts[(i + 1) % pts.length]; a += p.x * q.y - q.x * p.y; }
+  return a / 2;
+}
+function centroid(pts) {
+  const A = signedArea(pts);
+  if (Math.abs(A) < 1e-6) { const s = pts.reduce((s, p) => add(s, p), { x: 0, y: 0 }); return mul(s, 1 / pts.length); }
+  let cx = 0, cy = 0;
+  for (let i = 0; i < pts.length; i++) { const p = pts[i], q = pts[(i + 1) % pts.length]; const f = p.x * q.y - q.x * p.y; cx += (p.x + q.x) * f; cy += (p.y + q.y) * f; }
+  const c = { x: cx / (6 * A), y: cy / (6 * A) };
+  return pointInPoly(c, pts) ? c : labelPoint(pts, c);
+}
+function labelPoint(pts, c) { // para formas en L: busca un punto interior cercano
+  let best = pts[0], bd = Infinity;
+  for (let i = 0; i < pts.length; i++) for (let j = i + 2; j < pts.length; j++) {
+    const m = mul(add(pts[i], pts[j]), 0.5);
+    if (pointInPoly(m, pts)) { const d = len(sub(m, c)); if (d < bd) { bd = d; best = m; } }
+  }
+  return best;
+}
+function pointInPoly(p, pts) {
+  let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const a = pts[i], b = pts[j];
+    if ((a.y > p.y) !== (b.y > p.y) && p.x < ((b.x - a.x) * (p.y - a.y)) / (b.y - a.y) + a.x) inside = !inside;
+  }
+  return inside;
+}
+function perimeter(pts) { let s = 0; for (let i = 0; i < pts.length; i++) s += len(sub(pts[(i + 1) % pts.length], pts[i])); return s; }
+function wall(room, i) {
+  const a = room.pts[i], b = room.pts[(i + 1) % room.pts.length];
+  const d = norm(sub(b, a)), L = len(sub(b, a));
+  let n = { x: -d.y, y: d.x };
+  const mid = mul(add(a, b), 0.5);
+  if (pointInPoly(add(mid, mul(n, 0.02)), room.pts)) n = mul(n, -1); // n = normal exterior
+  return { a, b, d, L, nOut: n, nIn: mul(n, -1), mid };
+}
+function roomStats(r) {
+  const area = Math.abs(signedArea(r.pts)), per = perimeter(r.pts);
+  const openArea = r.openings.reduce((s, o) => s + o.width * (o.type === 'door' ? DOOR_H : WIN_H), 0);
+  return { area, per, wallArea: Math.max(0, per * r.height - openArea), vol: area * r.height };
+}
+
+// ---------------------------------------------------------------- AR support
+let arSupported = false;
+(async () => {
+  const st = $('#arStatus');
+  try { arSupported = !!(navigator.xr && await navigator.xr.isSessionSupported('immersive-ar')); } catch { arSupported = false; }
+  if (arSupported) { st.textContent = '✅ Tu móvil admite escaneo con cámara (realidad aumentada).'; }
+  else {
+    st.classList.add('warn');
+    st.innerHTML = !window.isSecureContext
+      ? '⚠️ Abre la app por <b>https://</b> para poder usar la cámara.'
+      : '⚠️ Este navegador no admite escaneo con cámara (WebXR). Usa <b>Chrome en Android</b> con ARCore. Mientras tanto puedes dibujar las habitaciones con tus medidas.';
+  }
+})();
+
+// ---------------------------------------------------------------- pantalla inicio
+function renderHome() {
+  const ul = $('#projectList');
+  ul.innerHTML = '';
+  if (!state.projects.length) { ul.innerHTML = '<li class="empty">Aún no hay proyectos</li>'; return; }
+  for (const p of [...state.projects].sort((a, b) => b.updated - a.updated)) {
+    const area = p.rooms.reduce((s, r) => s + Math.abs(signedArea(r.pts)), 0);
+    const li = document.createElement('li');
+    li.innerHTML = `<div class="info"><div class="name"></div><div class="meta">${p.rooms.length} habitación(es) · ${fmt2(area)} · ${new Date(p.updated).toLocaleDateString('es-ES')}</div></div>
+      <button data-a="open" title="Abrir">➡️</button><button data-a="del" title="Borrar">🗑️</button>`;
+    li.querySelector('.name').textContent = p.name;
+    li.querySelector('[data-a=open]').onclick = () => openProject(p);
+    li.querySelector('.info').onclick = () => openProject(p);
+    li.querySelector('[data-a=del]').onclick = async () => {
+      if (await confirmDlg(`¿Borrar “${p.name}”?`)) { state.projects = state.projects.filter((x) => x !== p); save(); renderHome(); }
+    };
+    ul.appendChild(li);
+  }
+}
+$('#newProject').onclick = () => {
+  const p = { id: uid(), name: 'Vivienda ' + (state.projects.length + 1), rooms: [], updated: Date.now() };
+  state.projects.push(p); save(); openProject(p);
+};
+$('#importFile').onchange = async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  try {
+    const p = JSON.parse(await f.text());
+    if (!Array.isArray(p.rooms)) throw new Error();
+    p.id = uid(); p.updated = Date.now(); state.projects.push(p); save(); renderHome();
+  } catch { alert('El archivo no es un proyecto válido.'); }
+  e.target.value = '';
+};
+
+function openProject(p) {
+  project = p; sel = null; mode = 'select'; drawPts = [];
+  $('#home').hidden = true; $('#editor').hidden = false;
+  $('#projectName').value = p.name;
+  requestAnimationFrame(() => { fit(); render(); });
+}
+$('#backHome').onclick = () => { touch(); project = null; $('#editor').hidden = true; $('#home').hidden = false; $('#menu').hidden = true; renderHome(); };
+$('#projectName').onchange = (e) => { project.name = e.target.value.trim() || 'Sin nombre'; touch(); };
+const touch = () => { if (project) { project.updated = Date.now(); save(); } };
+
+// ---------------------------------------------------------------- diálogos
+const dlg = $('#dlg');
+function openDlg(title, html, okText = 'Aceptar') {
+  $('#dlgTitle').textContent = title; $('#dlgBody').innerHTML = html; $('#dlgOk').textContent = okText;
+  $('#dlgOk').style.display = okText ? '' : 'none';
+  dlg.querySelector('button[value=cancel]').textContent = okText ? 'Cancelar' : 'Cerrar';
+  dlg.showModal();
+  const first = dlg.querySelector('#dlgBody input'); if (first) { first.focus(); first.select?.(); }
+  return new Promise((res) => dlg.addEventListener('close', () => res(dlg.returnValue === 'ok'), { once: true }));
+}
+const confirmDlg = (t) => openDlg(t, '', 'Sí');
+const num = (id) => parseFloat(String($(id).value).replace(',', '.'));
+
+// ---------------------------------------------------------------- editor: estado
+const svg = $('#plan');
+let view = { tx: 0, ty: 0, s: 60 }; // px por metro
+let sel = null;          // {room, wall?, op?}
+let mode = 'select';     // select | draw
+let drawPts = [];
+let cursor = null;       // posición en modo dibujo
+
+function fit() {
+  const r = svg.getBoundingClientRect();
+  const pts = project.rooms.flatMap((x) => x.pts);
+  if (!pts.length) { view = { s: 60, tx: r.width / 2, ty: r.height / 2 }; return; }
+  const xs = pts.map((p) => p.x), ys = pts.map((p) => p.y);
+  const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
+  const w = Math.max(maxX - minX, 1), h = Math.max(maxY - minY, 1);
+  const s = Math.min((r.width - 90) / w, (r.height - 90) / h, 200);
+  view = { s, tx: r.width / 2 - ((minX + maxX) / 2) * s, ty: r.height / 2 - ((minY + maxY) / 2) * s };
+}
+const toWorld = (sx, sy) => ({ x: (sx - view.tx) / view.s, y: (sy - view.ty) / view.s });
+
+// ---------------------------------------------------------------- render SVG
+function esc(t) { return String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]); }
+
+function planMarkup(rooms, px, opts = {}) {
+  // px = metros por píxel de pantalla (para tamaños de texto / trazos constantes)
+  const out = [];
+  const fs = 12 * px;
+  for (const r of rooms) {
+    const isSel = sel && sel.room === r && !opts.export;
+    const d = 'M' + r.pts.map((p) => `${p.x},${p.y}`).join('L') + 'Z';
+    out.push(`<path d="${d}" fill="${isSel ? '#e3edff' : '#f7f9fc'}" stroke="none" data-room="${r.id}"/>`);
+    out.push(`<path d="${d}" fill="none" stroke="${isSel ? '#1f6feb' : '#1b2430'}" stroke-width="${WALL_T}" stroke-linejoin="miter" pointer-events="none"/>`);
+    // aberturas
+    r.openings.forEach((o, oi) => {
+      if (o.wall >= r.pts.length) return;
+      const w = wall(r, o.wall);
+      const t = Math.min(Math.max(o.t, o.width / 2), w.L - o.width / 2);
+      let a = add(w.a, mul(w.d, t - o.width / 2)), b = add(w.a, mul(w.d, t + o.width / 2));
+      const opSel = sel && sel.op === o && !opts.export;
+      const col = opSel ? '#d1242f' : '#1b2430';
+      out.push(`<line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" stroke="#fff" stroke-width="${WALL_T + 0.02}"/>`);
+      if (o.type === 'window') {
+        for (const k of [-0.035, 0, 0.035]) {
+          const off = mul(w.nOut, k);
+          out.push(`<line x1="${a.x + off.x}" y1="${a.y + off.y}" x2="${b.x + off.x}" y2="${b.y + off.y}" stroke="${col}" stroke-width="${k ? 0.015 : 0.01}"/>`);
+        }
+      } else {
+        if (o.flip) [a, b] = [b, a];
+        const dir = norm(sub(b, a)), nin = o.out ? w.nOut : w.nIn;
+        const open = add(a, mul(nin, o.width));
+        const cross = dir.x * nin.y - dir.y * nin.x;
+        out.push(`<line x1="${a.x}" y1="${a.y}" x2="${open.x}" y2="${open.y}" stroke="${col}" stroke-width="0.03"/>`);
+        out.push(`<path d="M${b.x},${b.y} A${o.width},${o.width} 0 0 ${cross > 0 ? 1 : 0} ${open.x},${open.y}" fill="none" stroke="${col}" stroke-width="0.012" stroke-dasharray="0.05 0.03"/>`);
+      }
+      const hit = add(mul(add(a, b), 0.5), { x: 0, y: 0 });
+      if (!opts.export) out.push(`<circle cx="${hit.x}" cy="${hit.y}" r="${Math.max(o.width / 2, 14 * px)}" fill="transparent" data-room="${r.id}" data-op="${oi}"/>`);
+    });
+    // cotas
+    for (let i = 0; i < r.pts.length; i++) {
+      const w = wall(r, i);
+      if (w.L < 0.05) continue;
+      const p = add(w.mid, mul(w.nOut, 14 * px));
+      let ang = (Math.atan2(w.d.y, w.d.x) * 180) / Math.PI;
+      if (ang > 90) ang -= 180; if (ang < -90) ang += 180;
+      const wSel = sel && sel.room === r && sel.wall === i && !opts.export;
+      out.push(`<text x="${p.x}" y="${p.y}" font-size="${fs}" text-anchor="middle" dominant-baseline="middle" transform="rotate(${ang} ${p.x} ${p.y})" fill="${wSel ? '#d1242f' : '#4a5563'}" font-weight="${wSel ? 700 : 400}" pointer-events="none">${fmt(w.L)}</text>`);
+      if (isSel) {
+        out.push(`<line x1="${w.a.x}" y1="${w.a.y}" x2="${w.b.x}" y2="${w.b.y}" stroke="${wSel ? 'rgba(209,36,47,.35)' : 'transparent'}" stroke-width="${22 * px}" data-room="${r.id}" data-wall="${i}"/>`);
+      }
+    }
+    // nombre + superficie
+    const c = centroid(r.pts);
+    out.push(`<text x="${c.x}" y="${c.y - fs * 0.7}" font-size="${fs * 1.25}" font-weight="700" text-anchor="middle" fill="#1b2430" pointer-events="none">${esc(r.name)}</text>`);
+    out.push(`<text x="${c.x}" y="${c.y + fs * 0.9}" font-size="${fs}" text-anchor="middle" fill="#4a5563" pointer-events="none">${fmt2(Math.abs(signedArea(r.pts)))}</text>`);
+    if (isSel) r.pts.forEach((p, vi) => out.push(`<circle cx="${p.x}" cy="${p.y}" r="${9 * px}" fill="#fff" stroke="#1f6feb" stroke-width="${2.5 * px}" data-room="${r.id}" data-vertex="${vi}"/>`));
+  }
+  return out.join('');
+}
+
+function render() {
+  if (!project) return;
+  const px = 1 / view.s;
+  let html = `<g transform="translate(${view.tx} ${view.ty}) scale(${view.s})">`;
+  html += planMarkup(project.rooms, px);
+  if (mode === 'draw' && drawPts.length) {
+    const pts = cursor ? [...drawPts, cursor] : drawPts;
+    html += `<polyline points="${pts.map((p) => p.x + ',' + p.y).join(' ')}" fill="none" stroke="#1f6feb" stroke-width="${3 * px}" stroke-dasharray="${8 * px} ${4 * px}"/>`;
+    drawPts.forEach((p, i) => (html += `<circle cx="${p.x}" cy="${p.y}" r="${(i ? 5 : 9) * px}" fill="${i ? '#1f6feb' : '#fff'}" stroke="#1f6feb" stroke-width="${2 * px}"/>`));
+    if (cursor) {
+      const last = drawPts[drawPts.length - 1], m = mul(add(last, cursor), 0.5);
+      html += `<text x="${m.x}" y="${m.y - 10 * px}" font-size="${14 * px}" text-anchor="middle" fill="#1f6feb" font-weight="700">${fmt(len(sub(cursor, last)))}</text>`;
+    }
+  }
+  html += '</g>';
+  // escala gráfica
+  const bar = [0.5, 1, 2, 5, 10].find((m) => m * view.s > 60) || 10;
+  const sh = svg.clientHeight;
+  html += `<g transform="translate(14 ${sh - 18})"><line x1="0" y1="0" x2="${bar * view.s}" y2="0" stroke="#1b2430" stroke-width="3"/><text x="0" y="-6" font-size="11" fill="#1b2430">${bar} m</text></g>`;
+  svg.innerHTML = html;
+  renderCtx();
+  updateTools();
+}
+
+// ---------------------------------------------------------------- panel contextual
+function renderCtx() {
+  const ctx = $('#ctx');
+  const hint = $('#hint');
+  hint.textContent = '';
+  if (mode === 'draw') {
+    hint.textContent = drawPts.length ? 'Toca para añadir esquinas. Toca el primer punto para cerrar.' : 'Toca en el plano para poner la primera esquina';
+    ctx.hidden = false;
+    ctx.innerHTML = `<span class="lbl">Dibujando (${drawPts.length} esquinas)</span>
+      <button class="btn" id="cUndo">↶ Deshacer</button>
+      <button class="btn" id="cLen">📏 Medida…</button>
+      <button class="btn primary" id="cFinish" ${drawPts.length < 3 ? 'disabled' : ''}>Cerrar</button>
+      <button class="btn ghost" id="cCancel">Cancelar</button>`;
+    $('#cUndo').onclick = () => { drawPts.pop(); render(); };
+    $('#cCancel').onclick = () => { mode = 'select'; drawPts = []; render(); };
+    $('#cFinish').onclick = finishDraw;
+    $('#cLen').onclick = addByLength;
+    return;
+  }
+  if (!sel) {
+    ctx.hidden = true;
+    if (!project.rooms.length) hint.textContent = 'Empieza escaneando o dibujando una habitación';
+    return;
+  }
+  ctx.hidden = false;
+  const r = sel.room;
+  if (sel.op) {
+    const o = sel.op;
+    ctx.innerHTML = `<span class="lbl">${o.type === 'door' ? '🚪 Puerta' : '🪟 Ventana'}</span>
+      <div class="row">Ancho <input type="number" step="0.05" id="cOpW" value="${o.width.toFixed(2)}"> m
+      Posición <input type="number" step="0.05" id="cOpT" value="${(o.t - o.width / 2).toFixed(2)}"> m</div>
+      ${o.type === 'door' ? '<button class="btn" id="cFlip">↔ Bisagra</button><button class="btn" id="cOut">⇅ Sentido</button>' : ''}
+      <button class="btn danger" id="cOpDel">Borrar</button>
+      <button class="btn ghost" id="cOpOk">Listo</button>`;
+    $('#cOpW').onchange = (e) => { o.width = Math.max(0.3, parseFloat(e.target.value) || o.width); touch(); render(); };
+    $('#cOpT').onchange = (e) => { o.t = (parseFloat(e.target.value) || 0) + o.width / 2; touch(); render(); };
+    if ($('#cFlip')) { $('#cFlip').onclick = () => { o.flip = !o.flip; touch(); render(); }; $('#cOut').onclick = () => { o.out = !o.out; touch(); render(); }; }
+    $('#cOpDel').onclick = () => { r.openings.splice(r.openings.indexOf(o), 1); sel = { room: r }; touch(); render(); };
+    $('#cOpOk').onclick = () => { sel = { room: r }; render(); };
+    return;
+  }
+  if (sel.wall != null) {
+    const w = wall(r, sel.wall);
+    ctx.innerHTML = `<span class="lbl">Pared ${sel.wall + 1}</span>
+      <div class="row">Longitud <input type="number" step="0.01" id="cWL" value="${w.L.toFixed(2)}"> m</div>
+      <button class="btn" id="cDoor">🚪 Puerta</button>
+      <button class="btn" id="cWin">🪟 Ventana</button>
+      <button class="btn" id="cSplit">✂️ Dividir</button>
+      <button class="btn ghost" id="cWOk">Listo</button>`;
+    $('#cWL').onchange = (e) => { setWallLength(r, sel.wall, parseFloat(e.target.value)); touch(); render(); };
+    $('#cDoor').onclick = () => addOpening(r, sel.wall, 'door');
+    $('#cWin').onclick = () => addOpening(r, sel.wall, 'window');
+    $('#cSplit').onclick = () => { const i = sel.wall; r.pts.splice(i + 1, 0, w.mid); r.openings.forEach((o) => { if (o.wall > i) o.wall++; }); sel = { room: r }; touch(); render(); };
+    $('#cWOk').onclick = () => { sel = { room: r }; render(); };
+    return;
+  }
+  const st = roomStats(r);
+  ctx.innerHTML = `<span class="lbl">${esc(r.name)} · ${fmt2(st.area)}</span>
+    <button class="btn" id="cRen">✎ Nombre / altura</button>
+    <button class="btn" id="cRot">⟳ 90°</button>
+    <button class="btn danger" id="cDel">Borrar</button>`;
+  $('#cRen').onclick = () => editRoom(r);
+  $('#cRot').onclick = () => { const c = centroid(r.pts); r.pts = r.pts.map((p) => ({ x: c.x - (p.y - c.y), y: c.y + (p.x - c.x) })); touch(); render(); };
+  $('#cDel').onclick = async () => { if (await confirmDlg(`¿Borrar “${r.name}”?`)) { project.rooms.splice(project.rooms.indexOf(r), 1); sel = null; touch(); render(); } };
+  hint.textContent = 'Arrastra la habitación o sus esquinas · toca una pared para editarla';
+}
+
+function setWallLength(r, i, L) {
+  if (!(L > 0.05)) return;
+  const n = r.pts.length, w = wall(r, i);
+  const delta = mul(w.d, L - w.L);
+  const j = (i + 1) % n, k = (i + 2) % n;
+  // si la pared siguiente es perpendicular, la empujamos en paralelo (mantiene ángulos rectos)
+  const nextD = norm(sub(r.pts[k], r.pts[j]));
+  if (n >= 4 && Math.abs(nextD.x * w.d.x + nextD.y * w.d.y) < 0.2) {
+    r.pts[j] = add(r.pts[j], delta); r.pts[k] = add(r.pts[k], delta);
+  } else r.pts[j] = add(r.pts[j], delta);
+}
+function addOpening(r, i, type) {
+  const w = wall(r, i);
+  const width = Math.min(type === 'door' ? 0.8 : 1.2, w.L - 0.1);
+  const o = { type, wall: i, t: w.L / 2, width };
+  r.openings.push(o); sel = { room: r, op: o }; touch(); render();
+}
+async function editRoom(r) {
+  const ok = await openDlg('Habitación', `
+    <label>Nombre <input id="dName" value="${esc(r.name)}" list="roomNames"></label>
+    <datalist id="roomNames">${['Salón', 'Cocina', 'Dormitorio', 'Baño', 'Aseo', 'Pasillo', 'Recibidor', 'Terraza', 'Despacho', 'Lavadero', 'Trastero', 'Garaje'].map((n) => `<option value="${n}">`).join('')}</datalist>
+    <label>Altura del techo (m) <input id="dH" type="number" step="0.01" value="${r.height}"></label>`);
+  if (!ok) return;
+  r.name = $('#dName').value.trim() || r.name;
+  r.height = num('#dH') || r.height;
+  touch(); render();
+}
+function newRoom(pts, name) {
+  // normaliza orientación y ajusta a rejilla
+  pts = pts.map((p) => ({ x: +p.x.toFixed(3), y: +p.y.toFixed(3) }));
+  if (signedArea(pts) < 0) pts.reverse();
+  const r = { id: uid(), name: name || 'Habitación ' + (project.rooms.length + 1), height: 2.5, pts, openings: [] };
+  project.rooms.push(r); sel = { room: r }; touch();
+  return r;
+}
+function freeSpot(w) { // coloca nuevas habitaciones a la derecha de las existentes
+  const xs = project.rooms.flatMap((r) => r.pts.map((p) => p.x));
+  const ys = project.rooms.flatMap((r) => r.pts.map((p) => p.y));
+  return xs.length ? { x: snap(Math.max(...xs) + 0.5), y: snap(Math.min(...ys)) } : { x: -w / 2, y: 0 };
+}
+
+// ---------------------------------------------------------------- herramientas
+function updateTools() {
+  $('#toolDraw').classList.toggle('active', mode === 'draw');
+}
+$('#toolRect').onclick = async () => {
+  const ok = await openDlg('Habitación rectangular', `
+    <label>Nombre <input id="dName" value="Habitación ${project.rooms.length + 1}"></label>
+    <label>Ancho (m) <input id="dW" type="number" step="0.01" value="3.00"></label>
+    <label>Largo (m) <input id="dL" type="number" step="0.01" value="4.00"></label>`, 'Crear');
+  if (!ok) return;
+  const w = num('#dW'), l = num('#dL'); if (!(w > 0 && l > 0)) return;
+  const o = freeSpot(w);
+  newRoom([o, { x: o.x + w, y: o.y }, { x: o.x + w, y: o.y + l }, { x: o.x, y: o.y + l }], $('#dName').value);
+  mode = 'select'; fit(); render();
+};
+$('#toolDraw').onclick = () => { mode = mode === 'draw' ? 'select' : 'draw'; drawPts = []; sel = null; cursor = null; render(); };
+$('#toolSummary').onclick = () => showSummary();
+$('#toolScan').onclick = () => startAR();
+
+async function addByLength() {
+  if (!drawPts.length) { drawPts.push(freeSpot(0)); }
+  const ok = await openDlg('Siguiente pared', `
+    <label>Longitud (m) <input id="dL" type="number" step="0.01" value="3.00"></label>
+    <label>Dirección <select id="dDir"><option value="0">→ Derecha</option><option value="90">↓ Abajo</option><option value="180">← Izquierda</option><option value="270">↑ Arriba</option></select></label>`, 'Añadir');
+  if (!ok) return;
+  const L = num('#dL'), a = (parseFloat($('#dDir').value) * Math.PI) / 180;
+  if (!(L > 0)) return;
+  const last = drawPts[drawPts.length - 1];
+  const p = { x: last.x + Math.cos(a) * L, y: last.y + Math.sin(a) * L };
+  if (drawPts.length >= 3 && len(sub(p, drawPts[0])) < 0.03) { finishDraw(); return; }
+  drawPts.push({ x: +p.x.toFixed(3), y: +p.y.toFixed(3) }); render();
+}
+function finishDraw() {
+  if (drawPts.length >= 3) newRoom(drawPts);
+  drawPts = []; mode = 'select'; cursor = null; render();
+}
+function drawSnap(w) {
+  let p = { x: snap(w.x), y: snap(w.y) };
+  if (drawPts.length) {
+    const last = drawPts[drawPts.length - 1];
+    const d = sub(w, last);
+    if (Math.abs(d.y) < Math.abs(d.x) * 0.15) p.y = last.y;      // horizontal
+    else if (Math.abs(d.x) < Math.abs(d.y) * 0.15) p.x = last.x; // vertical
+    if (drawPts.length >= 2) { // alinear con el primer punto para cerrar recto
+      const f = drawPts[0];
+      if (Math.abs(p.x - f.x) < 12 / view.s) p.x = f.x;
+      if (Math.abs(p.y - f.y) < 12 / view.s) p.y = f.y;
+    }
+  }
+  return p;
+}
+
+// ---------------------------------------------------------------- interacción puntero
+const pointers = new Map();
+let drag = null;
+svg.addEventListener('pointerdown', (e) => {
+  svg.setPointerCapture(e.pointerId);
+  pointers.set(e.pointerId, { x: e.offsetX, y: e.offsetY });
+  if (pointers.size === 2) { drag = { kind: 'pinch', ...pinchState() }; return; }
+  const t = e.target.closest('[data-room]');
+  const info = t ? { room: project.rooms.find((r) => r.id === t.dataset.room), vertex: t.dataset.vertex, wall: t.dataset.wall, op: t.dataset.op } : null;
+  drag = { kind: 'pan', sx: e.offsetX, sy: e.offsetY, moved: false, info, view: { ...view } };
+  if (mode === 'select' && info && sel && sel.room === info.room) {
+    if (info.vertex != null) drag.kind = 'vertex';
+    else if (info.op != null) { drag.kind = 'op'; }
+    else drag.kind = 'room';
+    drag.orig = info.room.pts.map((p) => ({ ...p }));
+    drag.w0 = toWorld(e.offsetX, e.offsetY);
+  }
+});
+svg.addEventListener('pointermove', (e) => {
+  if (mode === 'draw' && pointers.size <= 1 && e.pointerType === 'mouse') { cursor = drawSnap(toWorld(e.offsetX, e.offsetY)); if (drawPts.length) render(); }
+  if (!pointers.has(e.pointerId) || !drag) return;
+  pointers.set(e.pointerId, { x: e.offsetX, y: e.offsetY });
+  if (drag.kind === 'pinch') {
+    if (pointers.size < 2) return;
+    const p = pinchState();
+    const k = p.dist / drag.dist;
+    const s = Math.min(Math.max(drag.s * k, 8), 600);
+    const w = { x: (drag.cx - drag.tx) / drag.s, y: (drag.cy - drag.ty) / drag.s };
+    view = { s, tx: p.cx - w.x * s, ty: p.cy - w.y * s };
+    render(); return;
+  }
+  const dx = e.offsetX - drag.sx, dy = e.offsetY - drag.sy;
+  if (!drag.moved && Math.hypot(dx, dy) < 6) return;
+  drag.moved = true;
+  const w = toWorld(e.offsetX, e.offsetY);
+  const r = drag.info?.room;
+  if (drag.kind === 'pan') { view.tx = drag.view.tx + dx; view.ty = drag.view.ty + dy; }
+  else if (drag.kind === 'room') {
+    const d = { x: snap(w.x - drag.w0.x), y: snap(w.y - drag.w0.y) };
+    let off = d;
+    // pegar a paredes de otras habitaciones
+    const snapD = 15 / view.s; let bx = null, by = null;
+    for (const p of drag.orig) for (const o of project.rooms) if (o !== r) for (const q of o.pts) {
+      const ex = q.x - (p.x + d.x), ey = q.y - (p.y + d.y);
+      if (Math.abs(ex) < snapD && (bx == null || Math.abs(ex) < Math.abs(bx))) bx = ex;
+      if (Math.abs(ey) < snapD && (by == null || Math.abs(ey) < Math.abs(by))) by = ey;
+    }
+    off = { x: d.x + (bx || 0), y: d.y + (by || 0) };
+    r.pts = drag.orig.map((p) => add(p, off));
+  } else if (drag.kind === 'vertex') {
+    const i = +drag.info.vertex, n = r.pts.length;
+    let p = { x: snap(w.x, 0.01), y: snap(w.y, 0.01) };
+    const tol = 10 / view.s;
+    for (const nb of [r.pts[(i + n - 1) % n], r.pts[(i + 1) % n]]) {
+      if (Math.abs(p.x - nb.x) < tol) p.x = nb.x;
+      if (Math.abs(p.y - nb.y) < tol) p.y = nb.y;
+    }
+    r.pts[i] = p;
+  } else if (drag.kind === 'op') {
+    const o = r.openings[+drag.info.op], wl = wall(r, o.wall);
+    const t = (w.x - wl.a.x) * wl.d.x + (w.y - wl.a.y) * wl.d.y;
+    o.t = snap(Math.min(Math.max(t, o.width / 2), wl.L - o.width / 2), 0.01);
+    sel = { room: r, op: o };
+  }
+  render();
+});
+function endPointer(e) {
+  pointers.delete(e.pointerId);
+  if (!drag) return;
+  if (drag.kind === 'pinch') { if (pointers.size === 0) drag = null; return; }
+  if (!drag.moved) onTap(e, drag.info);
+  else if (drag.kind !== 'pan') touch();
+  drag = null;
+}
+svg.addEventListener('pointerup', endPointer);
+svg.addEventListener('pointercancel', endPointer);
+svg.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const k = Math.exp(-e.deltaY * 0.0015);
+  const w = toWorld(e.offsetX, e.offsetY);
+  view.s = Math.min(Math.max(view.s * k, 8), 600);
+  view.tx = e.offsetX - w.x * view.s; view.ty = e.offsetY - w.y * view.s;
+  render();
+}, { passive: false });
+function pinchState() {
+  const [a, b] = [...pointers.values()];
+  return { dist: Math.hypot(a.x - b.x, a.y - b.y) || 1, cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2, s: view.s, tx: view.tx, ty: view.ty };
+}
+function onTap(e, info) {
+  if (mode === 'draw') {
+    const p = drawSnap(toWorld(e.offsetX, e.offsetY));
+    if (drawPts.length >= 3 && len(sub(p, drawPts[0])) * view.s < 22) { finishDraw(); return; }
+    drawPts.push(p); cursor = null; render(); return;
+  }
+  if (!info) { sel = null; }
+  else if (info.op != null && sel?.room === info.room) sel = { room: info.room, op: info.room.openings[+info.op] };
+  else if (info.wall != null) sel = { room: info.room, wall: +info.wall };
+  else if (info.vertex != null) sel = { room: info.room };
+  else if (sel?.room === info.room && (sel.wall != null || sel.op)) sel = { room: info.room };
+  else if (sel?.room === info.room) editRoom(info.room);
+  else sel = { room: info.room };
+  render();
+}
+window.addEventListener('resize', () => project && render());
+
+// ---------------------------------------------------------------- resumen y exportación
+function summaryTable() {
+  let T = { area: 0, per: 0, wallArea: 0, vol: 0 };
+  const rows = project.rooms.map((r) => {
+    const s = roomStats(r); for (const k in T) T[k] += s[k];
+    const nd = r.openings.filter((o) => o.type === 'door').length, nw = r.openings.length - nd;
+    return `<tr><td>${esc(r.name)}</td><td>${fmt2(s.area)}</td><td>${fmt(s.per)}</td><td>${fmt2(s.wallArea)}</td><td>${r.height.toFixed(2)}</td><td>${nd}/${nw}</td></tr>`;
+  }).join('');
+  return `<table class="sum"><thead><tr><th>Estancia</th><th>Suelo</th><th>Perím.</th><th>Paredes</th><th>Alto</th><th>P/V</th></tr></thead>
+    <tbody>${rows || '<tr><td colspan=6>Sin habitaciones</td></tr>'}</tbody>
+    <tfoot><tr><td>Total</td><td>${fmt2(T.area)}</td><td>${fmt(T.per)}</td><td>${fmt2(T.wallArea)}</td><td></td><td></td></tr></tfoot></table>
+    <p class="muted" style="font-size:12px">Paredes = superficie de pared descontando puertas (${DOOR_H} m) y ventanas (${WIN_H} m). Volumen total: ${T.vol.toFixed(1).replace('.', ',')} m³.</p>`;
+}
+function showSummary() { openDlg('Resumen', summaryTable(), ''); }
+
+function exportSVG() {
+  const pts = project.rooms.flatMap((r) => r.pts);
+  if (!pts.length) { alert('El plano está vacío.'); return null; }
+  const xs = pts.map((p) => p.x), ys = pts.map((p) => p.y);
+  const m = 1.0, minX = Math.min(...xs) - m, minY = Math.min(...ys) - m - 0.6;
+  const W = Math.max(...xs) - minX + m, H = Math.max(...ys) - minY + m;
+  const px = Math.max(W, H) / 900; // tamaño de texto relativo
+  const saveSel = sel; sel = null;
+  const body = planMarkup(project.rooms, px, { export: true });
+  sel = saveSel;
+  const total = project.rooms.reduce((s, r) => s + Math.abs(signedArea(r.pts)), 0);
+  const title = `<text x="${minX + 0.3}" y="${minY + 0.5}" font-size="${20 * px}" font-weight="700" fill="#1b2430">${esc(project.name)} — ${fmt2(total)}</text>`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${minX} ${minY} ${W} ${H}" width="${Math.round(W * 100)}" height="${Math.round(H * 100)}" font-family="Helvetica,Arial,sans-serif"><rect x="${minX}" y="${minY}" width="${W}" height="${H}" fill="#fff"/>${title}${body}</svg>`;
+}
+function download(name, blob) {
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+const fileBase = () => (project.name || 'plano').replace(/[^\w\-áéíóúñ ]/gi, '').trim().replace(/\s+/g, '_');
+async function exportPNG() {
+  const s = exportSVG(); if (!s) return;
+  const img = new Image();
+  img.src = URL.createObjectURL(new Blob([s], { type: 'image/svg+xml' }));
+  await img.decode();
+  const k = Math.min(3, 4000 / Math.max(img.width, img.height));
+  const c = document.createElement('canvas'); c.width = img.width * k; c.height = img.height * k;
+  c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+  c.toBlob((b) => download(fileBase() + '.png', b), 'image/png');
+}
+$('#menuBtn').onclick = (e) => { e.stopPropagation(); $('#menu').hidden = !$('#menu').hidden; };
+document.addEventListener('click', () => ($('#menu').hidden = true));
+$('#menu').onclick = (e) => {
+  const act = e.target.dataset.act; if (!act) return;
+  if (act === 'summary') showSummary();
+  if (act === 'svg') { const s = exportSVG(); if (s) download(fileBase() + '.svg', new Blob([s], { type: 'image/svg+xml' })); }
+  if (act === 'png') exportPNG();
+  if (act === 'json') download(fileBase() + '.json', new Blob([JSON.stringify(project, null, 1)], { type: 'application/json' }));
+  if (act === 'fit') { fit(); render(); }
+  if (act === 'print') {
+    const s = exportSVG(); if (!s) return;
+    $('#printArea').innerHTML = s + `<div style="font-family:sans-serif;margin-top:16px">${summaryTable()}</div>`;
+    setTimeout(() => window.print(), 50);
+  }
+};
+
+// ================================================================ ESCÁNER AR (WebXR)
+let xr = null;
+async function startAR() {
+  if (!arSupported) {
+    await openDlg('Escáner no disponible', `<p>El escaneo con cámara usa <b>WebXR</b>, disponible en <b>Chrome para Android</b> con “Servicios de Google Play para RA” (ARCore) y abriendo la app por <b>https</b>.</p>
+      <p>En iPhone, Safari no lo permite todavía: mide con un metro o medidor láser y usa <b>Dibujar</b> → <b>📏 Medida…</b> para introducir cada pared.</p>`, '');
+    return;
+  }
+  const overlay = $('#arOverlay');
+  let session;
+  try {
+    session = await navigator.xr.requestSession('immersive-ar', { requiredFeatures: ['hit-test'], optionalFeatures: ['dom-overlay', 'local-floor'], domOverlay: { root: overlay } });
+  } catch (err) { alert('No se pudo iniciar la cámara AR: ' + err.message); return; }
+  overlay.hidden = false;
+
+  const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+  renderer.setPixelRatio(window.devicePixelRatio);
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.xr.enabled = true;
+  renderer.xr.setReferenceSpaceType('local');
+  document.body.appendChild(renderer.domElement);
+  await renderer.xr.setSession(session);
+
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera();
+  scene.add(new THREE.HemisphereLight(0xffffff, 0xbbbbff, 3));
+
+  const reticle = new THREE.Mesh(new THREE.RingGeometry(0.06, 0.08, 32).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+  const dot = new THREE.Mesh(new THREE.CircleGeometry(0.01, 16).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0x1f6feb }));
+  reticle.add(dot); reticle.matrixAutoUpdate = false; reticle.visible = false; scene.add(reticle);
+
+  const ptMat = new THREE.MeshBasicMaterial({ color: 0x1f6feb });
+  const lineMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+  const wallMat = new THREE.MeshBasicMaterial({ color: 0x1f6feb, transparent: true, opacity: 0.25, side: THREE.DoubleSide });
+  const unitBox = new THREE.BoxGeometry(0.012, 0.012, 1).translate(0, 0, 0.5);
+  const group = new THREE.Group(); scene.add(group);
+  const live = new THREE.Mesh(unitBox, new THREE.MeshBasicMaterial({ color: 0xffd33d })); live.visible = false; scene.add(live);
+
+  const pts = []; let floorY = null; let hitSource = null; let current = null; let closed = false;
+  const viewerSpace = await session.requestReferenceSpace('viewer');
+  hitSource = await session.requestHitTestSource({ space: viewerSpace });
+
+  const segment = (mesh, a, b) => { mesh.position.copy(a); mesh.scale.set(1, 1, Math.max(a.distanceTo(b), 0.001)); mesh.lookAt(b); };
+  function rebuild() {
+    group.clear();
+    pts.forEach((p, i) => {
+      const s = new THREE.Mesh(new THREE.SphereGeometry(i === 0 ? 0.03 : 0.02, 16, 12), ptMat); s.position.copy(p); group.add(s);
+      if (i > 0) { const m = new THREE.Mesh(unitBox, lineMat); segment(m, pts[i - 1], p); group.add(m); }
+    });
+    if (closed && pts.length > 2) {
+      const m = new THREE.Mesh(unitBox, lineMat); segment(m, pts[pts.length - 1], pts[0]); group.add(m);
+      // paredes translúcidas de referencia (2,5 m)
+      for (let i = 0; i < pts.length; i++) {
+        const a = pts[i], b = pts[(i + 1) % pts.length];
+        const g = new THREE.PlaneGeometry(a.distanceTo(b), 2.5);
+        const w = new THREE.Mesh(g, wallMat);
+        w.position.set((a.x + b.x) / 2, floorY + 1.25, (a.z + b.z) / 2);
+        w.rotation.y = -Math.atan2(b.z - a.z, b.x - a.x);
+        group.add(w);
+      }
+    }
+    $('#arUndo').disabled = !pts.length;
+    $('#arClose').disabled = pts.length < 3;
+  }
+  function snapPoint(p) {
+    const q = p.clone(); if (floorY != null) q.y = floorY;
+    if ($('#arSnap').checked && pts.length >= 2) {
+      const a = pts[pts.length - 2], b = pts[pts.length - 1];
+      const prev = Math.atan2(b.z - a.z, b.x - a.x);
+      const L = Math.hypot(q.x - b.x, q.z - b.z);
+      const ang = Math.atan2(q.z - b.z, q.x - b.x);
+      let rel = ang - prev; rel = Math.atan2(Math.sin(rel), Math.cos(rel));
+      const target = Math.round(rel / (Math.PI / 2)) * (Math.PI / 2);
+      if (Math.abs(rel - target) < (12 * Math.PI) / 180) {
+        const na = prev + target; q.x = b.x + Math.cos(na) * L; q.z = b.z + Math.sin(na) * L;
+      }
+    }
+    return q;
+  }
+  const nearFirst = (q) => pts.length >= 3 && Math.hypot(q.x - pts[0].x, q.z - pts[0].z) < 0.15;
+
+  const onAdd = () => {
+    if (closed || !current) return;
+    const q = snapPoint(current);
+    if (nearFirst(q)) { closed = true; rebuild(); msg('Habitación cerrada. Pulsa ✓ para guardarla.'); return; }
+    if (floorY == null) floorY = current.y;
+    pts.push(q); rebuild();
+    navigator.vibrate?.(30);
+    msg(pts.length === 1 ? 'Ve a la siguiente esquina y pulsa ＋' : 'Sigue marcando esquinas. Vuelve a la primera para cerrar.');
+  };
+  const msg = (t) => ($('#arMsg').textContent = t);
+  $('#arAdd').onclick = onAdd;
+  $('#arUndo').onclick = () => { if (closed) closed = false; else pts.pop(); if (!pts.length) floorY = null; rebuild(); };
+  $('#arClose').onclick = async () => {
+    if (pts.length < 3) return;
+    const ptsCopy = pts.map((p) => ({ x: p.x, y: p.z }));
+    end();
+    const ok = await openDlg('Guardar habitación', `
+      <label>Nombre <input id="dName" value="Habitación ${project.rooms.length + 1}" list="rn2"></label>
+      <datalist id="rn2">${['Salón', 'Cocina', 'Dormitorio', 'Baño', 'Pasillo', 'Recibidor', 'Terraza', 'Despacho'].map((n) => `<option value="${n}">`).join('')}</datalist>
+      <label>Altura del techo (m) <input id="dH" type="number" step="0.01" value="2.50"></label>`, 'Guardar');
+    if (!ok) return;
+    // recoloca junto a las habitaciones existentes
+    const minX = Math.min(...ptsCopy.map((p) => p.x)), minY = Math.min(...ptsCopy.map((p) => p.y));
+    const o = freeSpot(0);
+    const r = newRoom(ptsCopy.map((p) => ({ x: p.x - minX + o.x, y: p.y - minY + o.y })), $('#dName').value);
+    r.height = num('#dH') || 2.5;
+    touch(); fit(); render();
+  };
+  $('#arExit').onclick = () => end();
+  // evita que tocar los botones dispare "select" en la escena
+  overlay.addEventListener('beforexrselect', (e) => e.preventDefault());
+  session.addEventListener('select', onAdd);
+
+  function end() { session.end().catch(() => {}); }
+  session.addEventListener('end', () => {
+    hitSource?.cancel(); renderer.setAnimationLoop(null); renderer.domElement.remove(); renderer.dispose();
+    overlay.hidden = true; xr = null;
+  });
+
+  rebuild();
+  msg('Apunta al suelo y muévelo despacio hasta ver el círculo blanco. Ponlo en una esquina y pulsa ＋');
+  renderer.setAnimationLoop((t, frame) => {
+    if (!frame) return;
+    const ref = renderer.xr.getReferenceSpace();
+    const hits = frame.getHitTestResults(hitSource);
+    if (hits.length) {
+      const pose = hits[0].getPose(ref);
+      reticle.visible = true;
+      reticle.matrix.fromArray(pose.transform.matrix);
+      current = new THREE.Vector3().setFromMatrixPosition(reticle.matrix);
+      if (floorY != null) { current.y = floorY; reticle.matrix.setPosition(current); }
+    } else { reticle.visible = false; current = null; }
+
+    if (current && pts.length && !closed) {
+      const q = snapPoint(current);
+      const last = pts[pts.length - 1];
+      live.visible = true; segment(live, last, q);
+      $('#arDist').textContent = fmt(Math.hypot(q.x - last.x, q.z - last.z)) + (nearFirst(q) ? ' · cerrar' : '');
+    } else {
+      live.visible = false;
+      $('#arDist').textContent = closed ? '' : '';
+    }
+    renderer.render(scene, camera);
+  });
+  xr = session;
+}
+
+// ---------------------------------------------------------------- PWA
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+renderHome();

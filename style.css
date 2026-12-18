@@ -1,0 +1,91 @@
+:root{
+  --bg:#f5f7fa; --fg:#1b2430; --muted:#66707d; --pri:#1f6feb; --line:#d8dee6;
+  --card:#fff; --danger:#d1242f; --sel:#1f6feb;
+  font-family: system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);overscroll-behavior:none}
+button{font:inherit;cursor:pointer}
+.screen{display:flex;flex-direction:column;height:100dvh}
+.screen[hidden]{display:none}
+.bar{display:flex;align-items:center;gap:8px;padding:10px 12px;padding-top:max(10px,env(safe-area-inset-top));background:var(--pri);color:#fff}
+.bar h1{font-size:20px;margin:0}
+.icon-btn{background:transparent;border:0;color:#fff;font-size:26px;width:40px;height:40px;border-radius:8px}
+.icon-btn:active{background:rgba(255,255,255,.2)}
+.title-input{flex:1;min-width:0;background:transparent;border:0;color:#fff;font-size:18px;font-weight:600;padding:6px;border-radius:6px}
+.title-input:focus{background:rgba(255,255,255,.15);outline:none}
+.home-body{padding:16px;overflow:auto;flex:1;max-width:640px;width:100%;margin:0 auto}
+.home-body h2{font-size:16px;margin:24px 0 8px}
+.muted{color:var(--muted)}
+.notice{font-size:14px;padding:10px 12px;border-radius:10px;margin:12px 0;background:#eef4ff;border:1px solid #c9dafc}
+.notice.warn{background:#fff7e6;border-color:#f3d48b}
+.btn{display:inline-block;border:1px solid var(--line);background:var(--card);color:var(--fg);padding:10px 16px;border-radius:10px;text-align:center}
+.btn.primary{background:var(--pri);border-color:var(--pri);color:#fff}
+.btn.ghost{background:transparent}
+.btn.danger{color:var(--danger);border-color:#f0b8bc}
+.btn.big{width:100%;padding:14px;font-size:17px;font-weight:600}
+.home-body .btn.ghost{margin-top:12px;width:100%}
+.list{list-style:none;margin:0;padding:0}
+.list li{display:flex;align-items:center;gap:10px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:8px}
+.list li .info{flex:1;min-width:0}
+.list li .name{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.list li .meta{font-size:13px;color:var(--muted)}
+.list li button{border:0;background:transparent;font-size:20px;padding:6px}
+.empty{color:var(--muted);text-align:center;padding:20px}
+
+#canvasWrap{position:relative;flex:1;overflow:hidden;background:#fff;
+  background-image:linear-gradient(#eef1f5 1px,transparent 1px),linear-gradient(90deg,#eef1f5 1px,transparent 1px);background-size:20px 20px}
+#plan{width:100%;height:100%;touch-action:none;display:block;user-select:none;-webkit-user-select:none}
+.hint{position:absolute;left:50%;top:10px;transform:translateX(-50%);background:rgba(27,36,48,.85);color:#fff;padding:6px 12px;border-radius:20px;font-size:13px;pointer-events:none;max-width:92%;text-align:center}
+.hint:empty{display:none}
+
+.toolbar{display:flex;background:var(--card);border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom)}
+.tool{flex:1;border:0;background:transparent;padding:8px 2px;font-size:12px;color:var(--fg);display:flex;flex-direction:column;align-items:center;gap:2px}
+.tool span{font-size:22px}
+.tool.active{color:var(--pri);background:#eef4ff}
+
+.ctx{background:var(--card);border-top:1px solid var(--line);padding:10px 12px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.ctx[hidden]{display:none}
+.ctx .lbl{font-weight:600;margin-right:auto;font-size:14px}
+.ctx .btn{padding:8px 12px;font-size:14px}
+.ctx input[type=number],.ctx input[type=text]{width:86px;padding:8px;border:1px solid var(--line);border-radius:8px;font:inherit}
+.ctx .row{display:flex;gap:6px;align-items:center;width:100%;flex-wrap:wrap}
+
+.menu{position:absolute;right:8px;top:60px;background:#fff;border:1px solid var(--line);border-radius:12px;box-shadow:0 8px 24px rgba(0,0,0,.15);z-index:20;display:flex;flex-direction:column;overflow:hidden}
+.menu[hidden]{display:none}
+.menu button{border:0;background:#fff;text-align:left;padding:12px 16px;font-size:15px}
+.menu button:active{background:#eef4ff}
+
+dialog{border:0;border-radius:14px;padding:0;width:min(92vw,420px);box-shadow:0 20px 60px rgba(0,0,0,.3)}
+dialog form{padding:16px}
+dialog h3{margin:0 0 12px}
+dialog menu{display:flex;justify-content:flex-end;gap:8px;padding:0;margin:16px 0 0}
+dialog label{display:block;margin:8px 0;font-size:14px}
+dialog input,dialog select{width:100%;padding:10px;border:1px solid var(--line);border-radius:8px;font:inherit;margin-top:4px}
+dialog::backdrop{background:rgba(0,0,0,.4)}
+table.sum{width:100%;border-collapse:collapse;font-size:13px}
+table.sum th,table.sum td{padding:6px 4px;border-bottom:1px solid var(--line);text-align:right}
+table.sum th:first-child,table.sum td:first-child{text-align:left}
+table.sum tfoot td{font-weight:700}
+
+/* ---- AR overlay ---- */
+#arOverlay{position:fixed;inset:0;z-index:100;pointer-events:none;color:#fff;font-family:inherit}
+#arOverlay[hidden]{display:none}
+#arOverlay button,#arOverlay label{pointer-events:auto}
+.ar-top{position:absolute;top:max(14px,env(safe-area-inset-top));left:0;right:0;display:flex;flex-direction:column;align-items:center;gap:8px}
+.ar-msg{background:rgba(0,0,0,.6);padding:8px 14px;border-radius:20px;font-size:15px;max-width:88%;text-align:center}
+.ar-dist{font-size:34px;font-weight:700;text-shadow:0 2px 6px rgba(0,0,0,.7)}
+.ar-opts{position:absolute;left:12px;bottom:130px;background:rgba(0,0,0,.55);padding:8px 12px;border-radius:12px;font-size:14px}
+.ar-bottom{position:absolute;bottom:max(28px,env(safe-area-inset-bottom));left:0;right:0;display:flex;justify-content:center;align-items:center;gap:28px}
+.ar-btn{border:0;border-radius:50%;background:rgba(255,255,255,.9);color:#1b2430;font-weight:700}
+.ar-btn.add{width:84px;height:84px;font-size:44px;background:#fff;box-shadow:0 0 0 6px rgba(255,255,255,.35)}
+.ar-btn.small{width:58px;height:58px;font-size:26px}
+.ar-btn:disabled{opacity:.4}
+.ar-exit{position:absolute;right:14px;top:max(14px,env(safe-area-inset-top));width:42px;height:42px;border-radius:50%;border:0;background:rgba(0,0,0,.55);color:#fff;font-size:20px}
+
+#printArea{display:none}
+@media print{
+  body>*{display:none!important}
+  #printArea{display:block!important}
+  #printArea svg{width:100%;height:auto}
+}
