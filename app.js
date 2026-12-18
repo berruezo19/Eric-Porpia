@@ -730,6 +730,17 @@ function orthogonalize(pts) {
   return q; // queda alineada con la cuadrícula del plano
 }
 
+function rotMat(a, b, g) { // dispositivo → Tierra, convención W3C: Rz(alpha)·Rx(beta)·Ry(gamma)
+  const r = Math.PI / 180, ca = Math.cos(a * r), sa = Math.sin(a * r), cb = Math.cos(b * r), sb = Math.sin(b * r), cg = Math.cos(g * r), sg = Math.sin(g * r);
+  return [
+    ca * cg - sa * sb * sg, -sa * cb, ca * sg + sa * sb * cg,
+    sa * cg + ca * sb * sg, ca * cb, sa * sg - ca * sb * cg,
+    -cb * sg, sb, cb * cg,
+  ];
+}
+let camFov = parseFloat(localStorage.getItem('planoar.camFov')) || 67; // campo de visión del lado largo de la imagen
+let camCeil = 2.5;
+
 async function startCam() {
   // 1) permisos de sensores (iOS los pide con un toque del usuario)
   if (typeof DeviceOrientationEvent !== 'undefined' && DeviceOrientationEvent.requestPermission) {
@@ -742,7 +753,7 @@ async function startCam() {
 
   const ov = $('#camOverlay'), video = $('#camVideo');
   video.srcObject = stream; ov.hidden = false; video.play().catch(() => {});
-  const pts = []; let closed = false, ray = null, last = 0, got = false;
+  const pts = []; let closed = false, ray = null, M = null, last = 0, got = false, raf = 0;
   const msg = (t) => ($('#camMsg').textContent = t);
   const hBtn = () => ($('#camHeight').textContent = '📱 Altura ' + fmt(camH));
   hBtn();
@@ -762,9 +773,10 @@ async function startCam() {
   const onOri = (e) => {
     if (e.beta == null) return;
     got = true;
-    const v = camRay(e.alpha || 0, e.beta, e.gamma || 0);
-    // suavizado para que el punto no tiemble
-    ray = ray ? { x: ray.x * 0.75 + v.x * 0.25, y: ray.y * 0.75 + v.y * 0.25, z: ray.z * 0.75 + v.z * 0.25 } : v;
+    const m = rotMat(e.alpha || 0, e.beta, e.gamma || 0);
+    // suavizado para que la imagen no tiemble
+    M = M ? M.map((x, i) => x * 0.6 + m[i] * 0.4) : m;
+    ray = { x: -M[2], y: -M[5], z: -M[8] };
     const now = performance.now(); if (now - last < 60) return; last = now;
     update();
   };
@@ -793,6 +805,93 @@ async function startCam() {
     g.fillStyle = '#1f6feb'; pts.forEach((q) => { g.beginPath(); g.arc(...S(q), 7, 0, 7); g.fill(); });
     if (p && !closed) { g.fillStyle = '#ffd33d'; g.beginPath(); g.arc(...S(p), 5, 0, 7); g.fill(); }
   }
+  // ---- capa de realidad aumentada: proyecta el suelo y las paredes sobre la imagen de la cámara
+  const cv = $('#camAR'), g = cv.getContext('2d');
+  const E = (p, z = 0) => [p.x, -p.y, z]; // plano → Tierra
+  function toDev(P) { // Tierra → coordenadas del móvil (x derecha, y arriba, z hacia ti)
+    const w = [P[0], P[1], P[2] - camH];
+    return [M[0] * w[0] + M[3] * w[1] + M[6] * w[2], M[1] * w[0] + M[4] * w[1] + M[7] * w[2], M[2] * w[0] + M[5] * w[1] + M[8] * w[2]];
+  }
+  const NEAR = 0.05;
+  function clipPoly(ds, closedPoly) { // recorta contra el plano cercano (lo que queda detrás de la cámara)
+    const out = [], n = ds.length, lim = closedPoly ? n : n - 1;
+    const inside = (d) => -d[2] > NEAR;
+    const cut = (p, q) => { const t = (-NEAR - p[2]) / (q[2] - p[2]); return [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t, -NEAR]; };
+    if (!closedPoly && n && inside(ds[0])) out.push(ds[0]);
+    for (let i = 0; i < lim; i++) {
+      const p = ds[i], q = ds[(i + 1) % n];
+      if (inside(p) && inside(q)) out.push(q);
+      else if (inside(p)) out.push(cut(p, q));
+      else if (inside(q)) { out.push(cut(p, q)); out.push(q); }
+    }
+    return out;
+  }
+  let W = 0, H = 0, F = 1;
+  function proj(d) { const z = -d[2]; return [W / 2 + (F * d[0]) / z, H / 2 - (F * d[1]) / z]; }
+  function path(P, closedPoly) {
+    const s = clipPoly(P.map(toDev), closedPoly).map(proj);
+    if (s.length < 2) return false;
+    g.beginPath(); s.forEach((q, i) => (i ? g.lineTo(q[0], q[1]) : g.moveTo(q[0], q[1]))); if (closedPoly) g.closePath();
+    return true;
+  }
+  function label(P, text, col = 'rgba(0,0,0,.65)') {
+    const d = toDev(P); if (-d[2] < 0.2) return;
+    const [x, y] = proj(d);
+    g.font = '600 15px system-ui,sans-serif'; const w = g.measureText(text).width + 14;
+    g.fillStyle = col; g.beginPath(); g.roundRect(x - w / 2, y - 13, w, 26, 13); g.fill();
+    g.fillStyle = '#fff'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(text, x, y + 1);
+  }
+  function dot(P, r, fill) {
+    const d = toDev(P); if (-d[2] < NEAR * 2) return;
+    const [x, y] = proj(d), rr = Math.max(5, Math.min(14, (F * r) / -d[2]));
+    g.fillStyle = fill; g.strokeStyle = '#fff'; g.lineWidth = 3; g.beginPath(); g.arc(x, y, rr, 0, 7); g.fill(); g.stroke();
+  }
+  function wallQuad(p, q, strong) {
+    if (path([E(p), E(q), E(q, camCeil), E(p, camCeil)], true)) {
+      g.fillStyle = strong ? 'rgba(31,111,235,.32)' : 'rgba(255,211,61,.22)'; g.fill();
+    }
+    g.strokeStyle = 'rgba(255,255,255,.75)'; g.lineWidth = 1.5;
+    for (const e of [[E(p, camCeil), E(q, camCeil)], [E(p), E(p, camCeil)], [E(q), E(q, camCeil)]]) if (path(e, false)) g.stroke();
+  }
+  function drawAR() {
+    raf = requestAnimationFrame(drawAR);
+    const dpr = window.devicePixelRatio || 1, cw = cv.clientWidth, ch = cv.clientHeight;
+    if (cv.width !== Math.round(cw * dpr) || cv.height !== Math.round(ch * dpr)) { cv.width = Math.round(cw * dpr); cv.height = Math.round(ch * dpr); }
+    g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, cw, ch);
+    if (!M) return;
+    W = cw; H = ch;
+    const vw = video.videoWidth || cw, vh = video.videoHeight || ch;
+    const scale = Math.max(cw / vw, ch / vh); // la imagen se recorta para llenar la pantalla (object-fit: cover)
+    F = (Math.max(vw, vh) / 2 / Math.tan((camFov * Math.PI) / 360)) * scale;
+    const tgt = current();
+    const ring = (c, rad) => Array.from({ length: 28 }, (_, i) => E({ x: c.x + rad * Math.cos(i / 28 * 2 * Math.PI), y: c.y + rad * Math.sin(i / 28 * 2 * Math.PI) }));
+    // suelo de la habitación cerrada
+    if (closed && path(pts.map((p) => E(p)), true)) { g.fillStyle = 'rgba(31,111,235,.3)'; g.fill(); }
+    // paredes
+    const n = pts.length;
+    for (let i = 0; i < n - 1; i++) wallQuad(pts[i], pts[i + 1], true);
+    if (closed && n > 2) wallQuad(pts[n - 1], pts[0], true);
+    if (tgt && n && !closed) wallQuad(pts[n - 1], tgt, false);
+    // líneas del suelo
+    g.lineCap = 'round';
+    const floorLine = (p, q, col, w, dash) => { if (path([E(p), E(q)], false)) { g.setLineDash(dash || []); g.strokeStyle = 'rgba(0,0,0,.35)'; g.lineWidth = w + 3; g.stroke(); g.strokeStyle = col; g.lineWidth = w; g.stroke(); g.setLineDash([]); } };
+    for (let i = 0; i < n - 1; i++) floorLine(pts[i], pts[i + 1], '#fff', 4);
+    if (closed && n > 2) floorLine(pts[n - 1], pts[0], '#fff', 4);
+    if (tgt && n && !closed) floorLine(pts[n - 1], tgt, '#ffd33d', 4, [14, 10]);
+    // retícula en el suelo
+    if (tgt && !closed) {
+      const close = nearFirst(tgt);
+      if (path(ring(tgt, 0.15), true)) { g.fillStyle = close ? 'rgba(46,160,67,.35)' : 'rgba(255,255,255,.18)'; g.fill(); g.strokeStyle = close ? '#2ea043' : '#fff'; g.lineWidth = 3; g.stroke(); }
+      if (path(ring(tgt, 0.03), true)) { g.fillStyle = '#ffd33d'; g.fill(); }
+    }
+    // esquinas y cotas
+    pts.forEach((p, i) => dot(E(p), 0.05, i === 0 ? '#2ea043' : '#1f6feb'));
+    const segs = []; for (let i = 0; i < n - 1; i++) segs.push([pts[i], pts[i + 1]]); if (closed && n > 2) segs.push([pts[n - 1], pts[0]]);
+    segs.forEach(([p, q]) => label(E(mul(add(p, q), 0.5)), fmt(len(sub(q, p)))));
+    if (tgt && n && !closed) label(E(mul(add(pts[n - 1], tgt), 0.5)), fmt(len(sub(tgt, pts[n - 1]))), 'rgba(176,136,0,.85)');
+  }
+  drawAR();
+
   const btns = () => { $('#camUndo').disabled = !pts.length; $('#camClose').disabled = pts.length < 3; };
 
   $('#camAdd').onclick = () => {
@@ -804,8 +903,15 @@ async function startCam() {
   $('#camUndo').onclick = () => { if (closed) closed = false; else pts.pop(); btns(); update(); };
   $('#camHeight').onclick = async () => {
     const ok = await openDlg('Altura del móvil', `<p class="muted">Distancia del suelo a la cámara mientras escaneas. Sostén el móvil siempre a la misma altura (p. ej. a la altura del pecho).</p>
-      <label>Altura (m) <input id="dH" type="number" step="0.01" value="${camH.toFixed(2)}"></label>`);
-    if (ok && num('#dH') > 0.3) { camH = num('#dH'); localStorage.setItem('planoar.camH', camH); hBtn(); update(); }
+      <label>Altura del móvil (m) <input id="dH" type="number" step="0.01" value="${camH.toFixed(2)}"></label>
+      <label>Altura del techo (m) <input id="dC" type="number" step="0.01" value="${camCeil.toFixed(2)}"></label>
+      <label>Campo de visión de la cámara (°) <input id="dF" type="number" step="1" value="${camFov}"></label>
+      <p class="muted" style="font-size:13px">Si las líneas dibujadas “resbalan” respecto a la imagen al girar el móvil, sube o baja el campo de visión hasta que se queden quietas.</p>`);
+    if (!ok) return;
+    if (num('#dH') > 0.3) { camH = num('#dH'); localStorage.setItem('planoar.camH', camH); }
+    if (num('#dC') > 1.5) camCeil = num('#dC');
+    if (num('#dF') > 30 && num('#dF') < 120) { camFov = num('#dF'); localStorage.setItem('planoar.camFov', camFov); }
+    hBtn(); update();
   };
   $('#camCal').onclick = async () => {
     const v = ray; if (!v || v.z > -0.05) { alert('Apunta primero la cruz a un punto del suelo.'); return; }
@@ -815,7 +921,7 @@ async function startCam() {
     camH = num('#dD') * -v.z / Math.hypot(v.x, v.y); localStorage.setItem('planoar.camH', camH); hBtn(); update();
   };
   function stop() {
-    window.removeEventListener('deviceorientation', onOri);
+    window.removeEventListener('deviceorientation', onOri); cancelAnimationFrame(raf);
     stream.getTracks().forEach((t) => t.stop()); video.srcObject = null; ov.hidden = true;
   }
   $('#camExit').onclick = stop;
@@ -827,7 +933,7 @@ async function startCam() {
     const ok = await openDlg('Guardar habitación', `
       <label>Nombre <input id="dName" value="Habitación ${project.rooms.length + 1}" list="rn3"></label>
       <datalist id="rn3">${['Salón', 'Cocina', 'Dormitorio', 'Baño', 'Pasillo', 'Recibidor', 'Terraza', 'Despacho'].map((n) => `<option value="${n}">`).join('')}</datalist>
-      <label>Altura del techo (m) <input id="dH" type="number" step="0.01" value="2.50"></label>
+      <label>Altura del techo (m) <input id="dH" type="number" step="0.01" value="${camCeil.toFixed(2)}"></label>
       <p class="muted" style="font-size:13px">Consejo: luego toca cada pared y corrige su longitud con un metro o láser para más precisión.</p>`, 'Guardar');
     if (!ok) return;
     const minX = Math.min(...P.map((p) => p.x)), minY = Math.min(...P.map((p) => p.y)), o = freeSpot(0);
@@ -835,7 +941,7 @@ async function startCam() {
     r.height = num('#dH') || 2.5; touch(); fit(); render();
   };
   btns();
-  msg('Quédate en el centro de la habitación. Apunta la cruz a una esquina del suelo y pulsa ＋');
+  msg('Quédate en el centro de la habitación. Pon el círculo en una esquina del suelo y pulsa ＋');
   update();
 }
 
