@@ -824,7 +824,7 @@ async function startCam() {
     const m = rotMat(e.alpha || 0, e.beta, e.gamma || 0); Mraw = m; oriBeta = e.beta; oriGamma = e.gamma || 0;
     // suavizado para que la imagen no tiemble
     M = M ? M.map((x, i) => x * 0.6 + m[i] * 0.4) : m;
-    const tNow = performance.now(); raw.push({ t: tNow, v: { x: -m[2], y: -m[5], z: -m[8] } });
+    const tNow = performance.now(); raw.push({ t: tNow, v: { x: -m[2], y: -m[5], z: -m[8] }, m });
     while (raw.length && tNow - raw[0].t > 1500) raw.shift();
     ray = { x: -M[2], y: -M[5], z: -M[8] };
     const now = performance.now(); if (now - last < 60) return; last = now;
@@ -896,12 +896,71 @@ async function startCam() {
   window.__planoarLift = lift; // para pruebas
   setTimeout(() => { if (!got) msg('⚠️ No llegan datos de los sensores. Cierra (✕) y vuelve a pulsar Escanear aceptando el permiso de “movimiento y orientación”. Si lo denegaste: borra los datos de la web en Ajustes › Safari › Avanzado.'); }, 2500);
 
-  function current() { const p = floorPt(ray); return p && snapPt(p); }
+  // rayo de la cámara que pasa por un píxel desplazado (off, en px de pantalla) respecto al centro
+  function rayFrom(Mx, off) {
+    let dx = off.x / F, dy = -off.y / F, dz = -1; const l = Math.hypot(dx, dy, dz); dx /= l; dy /= l; dz /= l;
+    return { x: Mx[0] * dx + Mx[1] * dy + Mx[2] * dz, y: Mx[3] * dx + Mx[4] * dy + Mx[5] * dz, z: Mx[6] * dx + Mx[7] * dy + Mx[8] * dz };
+  }
+  function current() { const r = snapOff && M ? rayFrom(M, snapOff) : ray; const p = floorPt(r); return p && snapPt(p); }
+
+  // ---- Detección automática de esquinas en la imagen (detector de Harris) alrededor de la cruz.
+  // Busca el punto donde se cruzan líneas (pared con pared y con el suelo) y lleva el círculo ahí.
+  const PS = 96, pcv = document.createElement('canvas'); pcv.width = pcv.height = PS;
+  const pg = pcv.getContext('2d', { willReadFrequently: true });
+  let snapOff = null, lastDetect = 0;
+  function detectCorner() {
+    if (!$('#camCorner').checked || !video.videoWidth || closed) { snapOff = null; return; }
+    const vw = video.videoWidth, vh = video.videoHeight, scale = Math.max(W / vw, H / vh);
+    const roi = Math.round(Math.min(vw, vh) * 0.24); // zona analizada (px de vídeo)
+    try { pg.drawImage(video, (vw - roi) / 2, (vh - roi) / 2, roi, roi, 0, 0, PS, PS); } catch { snapOff = null; return; }
+    const d = pg.getImageData(0, 0, PS, PS).data, N = PS * PS;
+    const gray = new Float32Array(N), bl = new Float32Array(N);
+    for (let i = 0; i < N; i++) gray[i] = (0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2]) / 255;
+    for (let y = 1; y < PS - 1; y++) for (let x = 1; x < PS - 1; x++) { // suavizado 3×3
+      let s = 0; for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) s += gray[(y + j) * PS + x + i]; bl[y * PS + x] = s / 9;
+    }
+    const xx = new Float32Array(N), yy = new Float32Array(N), xy = new Float32Array(N);
+    for (let y = 2; y < PS - 2; y++) for (let x = 2; x < PS - 2; x++) { // gradientes de Sobel
+      const p = (dx, dy) => bl[(y + dy) * PS + x + dx];
+      const gx = (p(1, -1) + 2 * p(1, 0) + p(1, 1)) - (p(-1, -1) + 2 * p(-1, 0) + p(-1, 1));
+      const gy = (p(-1, 1) + 2 * p(0, 1) + p(1, 1)) - (p(-1, -1) + 2 * p(0, -1) + p(1, -1));
+      const k = y * PS + x; xx[k] = gx * gx; yy[k] = gy * gy; xy[k] = gx * gy;
+    }
+    const R = new Float32Array(N); let best = null; const sig = PS * 0.3, c0 = PS / 2;
+    for (let y = 5; y < PS - 5; y++) for (let x = 5; x < PS - 5; x++) {
+      let a = 0, b = 0, c = 0;
+      for (let j = -2; j <= 2; j++) for (let i = -2; i <= 2; i++) { const k = (y + j) * PS + x + i; a += xx[k]; b += yy[k]; c += xy[k]; }
+      const r = a * b - c * c - 0.05 * (a + b) * (a + b); R[y * PS + x] = r;
+      if (r <= 0) continue;
+      const w = r * Math.exp(-((x - c0) ** 2 + (y - c0) ** 2) / (2 * sig * sig)); // elige la esquina más cercana a la cruz…
+      if (!best || w > best.w) best = { w, x, y };
+    }
+    if (!best) { snapOff = null; return; }
+    // …pero su posición exacta es el máximo real de la respuesta (sin sesgo hacia el centro)
+    let bx = best.x, by = best.y;
+    for (let it = 0; it < 8; it++) {
+      let nx = bx, ny = by;
+      for (let j = -2; j <= 2; j++) for (let i = -2; i <= 2; i++) {
+        const x = bx + i, y = by + j; if (x < 5 || y < 5 || x >= PS - 5 || y >= PS - 5) continue;
+        if (R[y * PS + x] > R[ny * PS + nx]) { nx = x; ny = y; }
+      }
+      if (nx === bx && ny === by) break; bx = nx; by = ny;
+    }
+    if (R[by * PS + bx] < 0.02) { snapOff = null; return; }
+    // ajuste a una parábola para precisión inferior a un píxel
+    const sub1 = (m, c, p) => { const den = m - 2 * c + p; return den < 0 ? Math.max(-0.5, Math.min(0.5, 0.5 * (m - p) / den)) : 0; };
+    const fx = bx + sub1(R[by * PS + bx - 1], R[by * PS + bx], R[by * PS + bx + 1]);
+    const fy = by + sub1(R[(by - 1) * PS + bx], R[by * PS + bx], R[(by + 1) * PS + bx]);
+    best = { x: fx, y: fy };
+    const k = (roi / PS) * scale;
+    snapOff = { x: (best.x + 0.5 - c0) * k, y: (best.y + 0.5 - c0) * k };
+    window.__planoarSnap = snapOff; // para pruebas
+  }
   function update() {
     const p = current();
     if (!p) { $('#camDist').textContent = ''; if (ray) msg('Inclina el móvil hacia el suelo'); drawMap(null); return; }
     if (closed) $('#camDist').textContent = '';
-    else if (pts.length) $('#camDist').textContent = fmt(len(sub(p, pts[pts.length - 1]))) + (nearFirst(p) ? ' · cerrar' : '');
+    else if (pts.length) $('#camDist').textContent = fmt(len(sub(p, pts[pts.length - 1]))) + (nearFirst(p) ? ' · cerrar' : snapOff ? ' 🧲' : '');
     else $('#camDist').textContent = 'a ' + fmt(len(p)) + ' de ti';
     // con la esquina muy lejos el ángulo es muy tumbado y un pequeño temblor da mucho error
     const far = !closed && len(p) / camH > 2.4;
@@ -980,6 +1039,7 @@ async function startCam() {
     const vw = video.videoWidth || cw, vh = video.videoHeight || ch;
     const scale = Math.max(cw / vw, ch / vh); // la imagen se recorta para llenar la pantalla (object-fit: cover)
     F = (Math.max(vw, vh) / 2 / Math.tan((camFov * Math.PI) / 360)) * scale;
+    if (performance.now() - lastDetect > 90) { lastDetect = performance.now(); detectCorner(); }
     const tgt = current();
     const ring = (c, rad) => Array.from({ length: 28 }, (_, i) => E({ x: c.x + rad * Math.cos(i / 28 * 2 * Math.PI), y: c.y + rad * Math.sin(i / 28 * 2 * Math.PI) }));
     // suelo de la habitación cerrada
@@ -997,8 +1057,13 @@ async function startCam() {
     if (tgt && n && !closed) floorLine(pts[n - 1], tgt, '#ffd33d', 4, [14, 10]);
     // retícula en el suelo
     if (tgt && !closed) {
-      const close = nearFirst(tgt);
-      if (path(ring(tgt, 0.15), true)) { g.fillStyle = close ? 'rgba(46,160,67,.35)' : 'rgba(255,255,255,.18)'; g.fill(); g.strokeStyle = close ? '#2ea043' : '#fff'; g.lineWidth = 3; g.stroke(); }
+      const close = nearFirst(tgt), mag = !!snapOff;
+      if (path(ring(tgt, 0.15), true)) { g.fillStyle = close ? 'rgba(46,160,67,.35)' : mag ? 'rgba(63,182,255,.3)' : 'rgba(255,255,255,.18)'; g.fill(); g.strokeStyle = close ? '#2ea043' : mag ? '#3fb6ff' : '#fff'; g.lineWidth = 3; g.stroke(); }
+      if (mag) { // marca de esquina detectada
+        const sx = W / 2 + snapOff.x, sy = H / 2 + snapOff.y;
+        g.strokeStyle = '#3fb6ff'; g.lineWidth = 3; g.beginPath(); g.arc(sx, sy, 9, 0, 7); g.stroke();
+        g.setLineDash([4, 4]); g.beginPath(); g.moveTo(W / 2, H / 2); g.lineTo(sx, sy); g.stroke(); g.setLineDash([]);
+      }
       if (path(ring(tgt, 0.03), true)) { g.fillStyle = '#ffd33d'; g.fill(); }
     }
     // esquinas y cotas
@@ -1012,9 +1077,9 @@ async function startCam() {
   const btns = () => { $('#camUndo').disabled = !pts.length; $('#camClose').disabled = pts.length < 3; };
 
   const avgRay = (since) => {
-    const s = raw.filter((q) => q.t >= since); if (s.length < 3) return ray;
-    const v = s.reduce((acc, q) => ({ x: acc.x + q.v.x, y: acc.y + q.v.y, z: acc.z + q.v.z }), { x: 0, y: 0, z: 0 });
-    return { x: v.x / s.length, y: v.y / s.length, z: v.z / s.length };
+    const s = raw.filter((q) => q.t >= since); if (s.length < 3) return snapOff && M ? rayFrom(M, snapOff) : ray;
+    const Ma = s.reduce((acc, q) => acc.map((x, i) => x + q.m[i] / s.length), [0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    return rayFrom(Ma, snapOff || { x: 0, y: 0 });
   };
   $('#camAdd').onclick = async () => {
     if (closed || busy || !current()) return;
