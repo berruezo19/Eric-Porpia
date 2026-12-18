@@ -284,11 +284,13 @@ function renderCtx() {
     const w = wall(r, sel.wall);
     ctx.innerHTML = `<span class="lbl">Pared ${sel.wall + 1}</span>
       <div class="row">Longitud <input type="number" step="0.01" id="cWL" value="${w.L.toFixed(2)}"> m</div>
+      <button class="btn" id="cScale">📐 Corregir toda la habitación</button>
       <button class="btn" id="cDoor">🚪 Puerta</button>
       <button class="btn" id="cWin">🪟 Ventana</button>
       <button class="btn" id="cSplit">✂️ Dividir</button>
       <button class="btn ghost" id="cWOk">Listo</button>`;
     $('#cWL').onchange = (e) => { setWallLength(r, sel.wall, parseFloat(e.target.value)); touch(); render(); };
+    $('#cScale').onclick = () => scaleRoomTo(r, sel.wall);
     $('#cDoor').onclick = () => addOpening(r, sel.wall, 'door');
     $('#cWin').onclick = () => addOpening(r, sel.wall, 'window');
     $('#cSplit').onclick = () => { const i = sel.wall; r.pts.splice(i + 1, 0, w.mid); r.openings.forEach((o) => { if (o.wall > i) o.wall++; }); sel = { room: r }; touch(); render(); };
@@ -306,6 +308,21 @@ function renderCtx() {
   hint.textContent = 'Arrastra la habitación o sus esquinas · toca una pared para editarla';
 }
 
+async function scaleRoomTo(r, i) {
+  const w = wall(r, i);
+  const ok = await openDlg('Corregir con una medida real', `<p class="muted">Mide esta pared con un metro o con la app <b>Medidas</b> del iPhone y escribe la medida real. Toda la habitación se ajustará en proporción${r.camH ? ' y la app aprenderá tu altura real para los próximos escaneos' : ''}.</p>
+    <label>Medida real de la pared ${i + 1} (m) <input id="dL" type="number" step="0.01" value="${w.L.toFixed(2)}"></label>`, 'Corregir');
+  if (!ok) return;
+  const L = num('#dL'); if (!(L > 0.05) || w.L < 0.01) return;
+  const k = L / w.L, o = r.pts[0];
+  r.pts = r.pts.map((p) => ({ x: +(o.x + (p.x - o.x) * k).toFixed(3), y: +(o.y + (p.y - o.y) * k).toFixed(3) }));
+  r.openings.forEach((q) => (q.t *= k));
+  if (r.camH) { // escaneada con la cámara: corrige la altura del móvil para la próxima vez
+    r.camH *= k; camH = r.camH;
+    localStorage.setItem('planoar.camH', camH); localStorage.setItem('planoar.camCal', '1');
+  }
+  touch(); render();
+}
 function setWallLength(r, i, L) {
   if (!(L > 0.05)) return;
   const n = r.pts.length, w = wall(r, i);
@@ -780,7 +797,8 @@ async function startCam() {
 
   const ov = $('#camOverlay'), video = $('#camVideo');
   video.srcObject = stream; ov.hidden = false; video.play().catch(() => {});
-  const pts = []; let closed = false, ray = null, M = null, last = 0, got = false, raf = 0;
+  const pts = []; let closed = false, ray = null, M = null, last = 0, got = false, raf = 0, busy = false;
+  const raw = []; // lecturas sin suavizar de los últimos instantes
   const msg = (t) => ($('#camMsg').textContent = t);
   const hBtn = () => ($('#camHeight').textContent = '📱 Altura ' + fmt(camH));
   hBtn();
@@ -803,6 +821,8 @@ async function startCam() {
     const m = rotMat(e.alpha || 0, e.beta, e.gamma || 0);
     // suavizado para que la imagen no tiemble
     M = M ? M.map((x, i) => x * 0.6 + m[i] * 0.4) : m;
+    const tNow = performance.now(); raw.push({ t: tNow, v: { x: -m[2], y: -m[5], z: -m[8] } });
+    while (raw.length && tNow - raw[0].t > 1500) raw.shift();
     ray = { x: -M[2], y: -M[5], z: -M[8] };
     const now = performance.now(); if (now - last < 60) return; last = now;
     update();
@@ -813,10 +833,14 @@ async function startCam() {
   function current() { const p = floorPt(ray); return p && snapPt(p); }
   function update() {
     const p = current();
-    if (!p) { $('#camDist').textContent = ''; msg('Inclina el móvil hacia el suelo'); drawMap(null); return; }
+    if (!p) { $('#camDist').textContent = ''; if (ray) msg('Inclina el móvil hacia el suelo'); drawMap(null); return; }
     if (closed) $('#camDist').textContent = '';
     else if (pts.length) $('#camDist').textContent = fmt(len(sub(p, pts[pts.length - 1]))) + (nearFirst(p) ? ' · cerrar' : '');
     else $('#camDist').textContent = 'a ' + fmt(len(p)) + ' de ti';
+    // con la esquina muy lejos el ángulo es muy tumbado y un pequeño temblor da mucho error
+    const far = !closed && len(p) / camH > 2.4;
+    $('#camDist').style.color = far ? '#ffb02e' : '';
+    if (far && !busy) msg('⚠️ Esquina lejos: la medida será menos precisa. Si puedes, acércate al centro.');
     drawMap(p);
   }
   function drawMap(p) {
@@ -921,8 +945,18 @@ async function startCam() {
 
   const btns = () => { $('#camUndo').disabled = !pts.length; $('#camClose').disabled = pts.length < 3; };
 
-  $('#camAdd').onclick = () => {
-    if (closed) return; const p = current(); if (!p) return;
+  const avgRay = (since) => {
+    const s = raw.filter((q) => q.t >= since); if (s.length < 3) return ray;
+    const v = s.reduce((acc, q) => ({ x: acc.x + q.v.x, y: acc.y + q.v.y, z: acc.z + q.v.z }), { x: 0, y: 0, z: 0 });
+    return { x: v.x / s.length, y: v.y / s.length, z: v.z / s.length };
+  };
+  $('#camAdd').onclick = async () => {
+    if (closed || busy || !current()) return;
+    // medio segundo de lecturas con el móvil quieto: mucho más preciso que una sola
+    busy = true; $('#camAdd').disabled = true; const t0 = performance.now() + 150;
+    msg('Quieto… midiendo'); await new Promise((res) => setTimeout(res, 650));
+    busy = false; $('#camAdd').disabled = false;
+    const fp = floorPt(avgRay(t0)); if (!fp) return; const p = snapPt(fp);
     if (nearFirst(p)) { closed = true; msg('Habitación cerrada ✓ Pulsa ✓ para guardarla'); update(); btns(); return; }
     pts.push(p); navigator.vibrate?.(30); btns(); update();
     msg(pts.length === 1 ? 'Sin moverte del sitio, apunta a la siguiente esquina (en orden)' : 'Sigue con la siguiente esquina. Vuelve a la primera para cerrar.');
@@ -935,7 +969,7 @@ async function startCam() {
       <label>Campo de visión de la cámara (°) <input id="dF" type="number" step="1" value="${camFov}"></label>
       <p class="muted" style="font-size:13px">Si las líneas dibujadas “resbalan” respecto a la imagen al girar el móvil, sube o baja el campo de visión hasta que se queden quietas.</p>`);
     if (!ok) return;
-    if (num('#dH') > 0.3) { camH = num('#dH'); localStorage.setItem('planoar.camH', camH); }
+    if (num('#dH') > 0.3 && Math.abs(num('#dH') - camH) > 0.004) { camH = num('#dH'); localStorage.setItem('planoar.camH', camH); }
     if (num('#dC') > 1.5) camCeil = num('#dC');
     if (num('#dF') > 30 && num('#dF') < 120) { camFov = num('#dF'); localStorage.setItem('planoar.camFov', camFov); }
     hBtn(); update();
@@ -945,7 +979,9 @@ async function startCam() {
     const ok = await openDlg('Calibrar altura', `<p class="muted">Apunta la cruz a un punto del suelo cuya distancia hasta tus pies conozcas (mídela con un metro) y escríbela. La app ajusta la altura y las medidas serán más precisas.</p>
       <label>Distancia real hasta ese punto (m) <input id="dD" type="number" step="0.01" value="2.00"></label>`, 'Calibrar');
     if (!ok || !(num('#dD') > 0.2)) return;
-    camH = num('#dD') * -v.z / Math.hypot(v.x, v.y); localStorage.setItem('planoar.camH', camH); hBtn(); update();
+    camH = num('#dD') * -v.z / Math.hypot(v.x, v.y); localStorage.setItem('planoar.camH', camH);
+    localStorage.setItem('planoar.camCal', '1'); $('#camCal').classList.remove('pulse');
+    msg('✓ Calibrado. Quieto en el centro, marca cada esquina con ＋'); hBtn(); update();
   };
   function stop() {
     window.removeEventListener('deviceorientation', onOri); cancelAnimationFrame(raf);
@@ -965,11 +1001,16 @@ async function startCam() {
     if (!ok) return;
     const minX = Math.min(...P.map((p) => p.x)), minY = Math.min(...P.map((p) => p.y)), o = freeSpot(0);
     const r = newRoom(P.map((p) => ({ x: p.x - minX + o.x, y: p.y - minY + o.y })), $('#dName').value);
-    r.height = num('#dH') || 2.5; touch(); fit(); render();
+    r.height = num('#dH') || 2.5; r.camH = camH; touch(); fit(); render();
+    sel = { room: r, wall: 0 }; render();
+    $('#hint').textContent = '📐 Para afinar: mide esta pared de verdad y pulsa “Corregir toda la habitación”';
   };
   btns();
-  msg('Quédate en el centro de la habitación. Pon el círculo en una esquina del suelo y pulsa ＋');
   update();
+  const calibrated = localStorage.getItem('planoar.camCal');
+  $('#camCal').classList.toggle('pulse', !calibrated);
+  msg(calibrated ? 'Quédate en el centro de la habitación. Pon el círculo en una esquina del suelo y pulsa ＋'
+    : 'Primero pulsa 🎯 Calibrar: así las medidas salen bien. Después, quieto en el centro, marca cada esquina con ＋');
 }
 
 // ---------------------------------------------------------------- PWA

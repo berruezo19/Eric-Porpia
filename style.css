@@ -97,6 +97,8 @@ table.sum tfoot td{font-weight:700}
 .cam-opts{position:absolute;left:10px;right:10px;bottom:132px;display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
 .cam-chip{background:rgba(0,0,0,.6);color:#fff;border:1px solid rgba(255,255,255,.3);border-radius:18px;padding:7px 12px;font-size:14px}
 #camOverlay .ar-top{z-index:2}
+.cam-chip.pulse{border-color:#ffd33d;color:#ffd33d;animation:pulse 1.2s infinite}
+@keyframes pulse{50%{box-shadow:0 0 0 6px rgba(255,211,61,.35)}}
 #camOverlay .ar-msg{max-width:calc(100% - 120px)}
 
 #printArea{display:none}
