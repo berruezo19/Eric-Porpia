@@ -83,6 +83,21 @@ table.sum tfoot td{font-weight:700}
 .ar-btn:disabled{opacity:.4}
 .ar-exit{position:absolute;right:14px;top:max(14px,env(safe-area-inset-top));width:42px;height:42px;border-radius:50%;border:0;background:rgba(0,0,0,.55);color:#fff;font-size:20px}
 
+/* ---- cámara + sensores ---- */
+#camOverlay{position:fixed;inset:0;z-index:90;background:#000;color:#fff}
+#camOverlay[hidden]{display:none}
+#camVideo{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.cross{position:absolute;left:50%;top:50%;width:64px;height:64px;margin:-32px 0 0 -32px;pointer-events:none}
+.cross:before,.cross:after{content:"";position:absolute;background:#ffd33d;box-shadow:0 0 3px #000}
+.cross:before{left:31px;top:0;width:2px;height:64px}
+.cross:after{top:31px;left:0;height:2px;width:64px}
+.cross span{position:absolute;left:22px;top:22px;width:20px;height:20px;border:2px solid #ffd33d;border-radius:50%}
+#camMap{position:absolute;right:10px;top:calc(max(14px,env(safe-area-inset-top)) + 52px);width:120px;height:120px;background:rgba(0,0,0,.45);border-radius:12px}
+.cam-opts{position:absolute;left:10px;right:10px;bottom:132px;display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
+.cam-chip{background:rgba(0,0,0,.6);color:#fff;border:1px solid rgba(255,255,255,.3);border-radius:18px;padding:7px 12px;font-size:14px}
+#camOverlay .ar-top{z-index:2}
+#camOverlay .ar-msg{max-width:calc(100% - 120px)}
+
 #printArea{display:none}
 @media print{
   body>*{display:none!important}

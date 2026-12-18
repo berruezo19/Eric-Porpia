@@ -75,7 +75,7 @@ let arSupported = false;
     st.classList.add('warn');
     st.innerHTML = !window.isSecureContext
       ? '⚠️ Abre la app por <b>https://</b> para poder usar la cámara.'
-      : '⚠️ Este navegador no admite escaneo con cámara (WebXR). Usa <b>Chrome en Android</b> con ARCore. Mientras tanto puedes dibujar las habitaciones con tus medidas.';
+      : '📱 En este móvil el escáner usa la <b>cámara + sensores de inclinación</b>: quédate quieto en el centro de la habitación y apunta la cruz a cada esquina del suelo.';
   }
 })();
 
@@ -566,11 +566,7 @@ $('#menu').onclick = (e) => {
 // ================================================================ ESCÁNER AR (WebXR)
 let xr = null;
 async function startAR() {
-  if (!arSupported) {
-    await openDlg('Escáner no disponible', `<p>El escaneo con cámara usa <b>WebXR</b>, disponible en <b>Chrome para Android</b> con “Servicios de Google Play para RA” (ARCore) y abriendo la app por <b>https</b>.</p>
-      <p>En iPhone, Safari no lo permite todavía: mide con un metro o medidor láser y usa <b>Dibujar</b> → <b>📏 Medida…</b> para introducir cada pared.</p>`, '');
-    return;
-  }
+  if (!arSupported) return startCam();
   const overlay = $('#arOverlay');
   let session;
   try {
@@ -709,6 +705,138 @@ async function startAR() {
     renderer.render(scene, camera);
   });
   xr = session;
+}
+
+// ================================================================ CÁMARA + SENSORES (iPhone / sin WebXR)
+// Te quedas quieto en un punto con el móvil a una altura h. Al apuntar la cruz a un punto del suelo,
+// la orientación del móvil da la dirección del rayo de la cámara; cortándolo con el plano del suelo
+// obtenemos la posición del punto: distancia = h / tan(ángulo bajo la horizontal).
+let camH = parseFloat(localStorage.getItem('planoar.camH')) || 1.4;
+function camRay(a, b, g) { // vector de la cámara trasera en coordenadas de la Tierra (x, y horizontales, z arriba)
+  const r = Math.PI / 180, ca = Math.cos(a * r), sa = Math.sin(a * r), cb = Math.cos(b * r), sb = Math.sin(b * r), cg = Math.cos(g * r), sg = Math.sin(g * r);
+  return { x: -ca * sg - sa * sb * cg, y: -sa * sg + ca * sb * cg, z: -cb * cg };
+}
+function orthogonalize(pts) {
+  // gira para que la primera pared quede horizontal, ajusta paredes casi rectas y deshace el giro
+  const n = pts.length, d0 = sub(pts[1], pts[0]), th = Math.atan2(d0.y, d0.x);
+  const rot = (p, t) => ({ x: p.x * Math.cos(t) - p.y * Math.sin(t), y: p.x * Math.sin(t) + p.y * Math.cos(t) });
+  const q = pts.map((p) => rot(p, -th));
+  const kind = q.map((p, i) => { const d = sub(q[(i + 1) % n], p), ang = Math.abs(Math.atan2(d.y, d.x)) * 180 / Math.PI;
+    return ang < 15 || ang > 165 ? 'H' : Math.abs(ang - 90) < 15 ? 'V' : null; });
+  for (const k of ['H', 'V']) kind.forEach((kd, i) => {
+    if (kd !== k) return; const j = (i + 1) % n, f = k === 'H' ? 'y' : 'x';
+    const m = (q[i][f] + q[j][f]) / 2; q[i][f] = m; q[j][f] = m;
+  });
+  return q; // queda alineada con la cuadrícula del plano
+}
+
+async function startCam() {
+  // 1) permisos de sensores (iOS los pide con un toque del usuario)
+  if (typeof DeviceOrientationEvent !== 'undefined' && DeviceOrientationEvent.requestPermission) {
+    try { await DeviceOrientationEvent.requestPermission(); } catch { /* si se deniega, avisamos más abajo */ }
+  }
+  // 2) cámara trasera
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false }); }
+  catch (e) { alert('No se pudo abrir la cámara: ' + (e.message || e) + '\nRevisa Ajustes › Safari › Cámara.'); return; }
+
+  const ov = $('#camOverlay'), video = $('#camVideo');
+  video.srcObject = stream; ov.hidden = false; video.play().catch(() => {});
+  const pts = []; let closed = false, ray = null, last = 0, got = false;
+  const msg = (t) => ($('#camMsg').textContent = t);
+  const hBtn = () => ($('#camHeight').textContent = '📱 Altura ' + fmt(camH));
+  hBtn();
+
+  const floorPt = (v) => { if (!v || v.z > -0.05) return null; const t = camH / -v.z; return { x: v.x * t, y: -v.y * t }; };
+  function snapPt(p) {
+    if (!$('#camSnap').checked || pts.length < 2) return p;
+    const a = pts[pts.length - 2], b = pts[pts.length - 1];
+    const prev = Math.atan2(b.y - a.y, b.x - a.x), L = len(sub(p, b));
+    let rel = Math.atan2(p.y - b.y, p.x - b.x) - prev; rel = Math.atan2(Math.sin(rel), Math.cos(rel));
+    const tg = Math.round(rel / (Math.PI / 2)) * (Math.PI / 2);
+    if (Math.abs(rel - tg) > 0.3) return p;
+    return { x: b.x + Math.cos(prev + tg) * L, y: b.y + Math.sin(prev + tg) * L };
+  }
+  const nearFirst = (p) => pts.length >= 3 && len(sub(p, pts[0])) < Math.max(0.25, len(pts[0]) * 0.1);
+
+  const onOri = (e) => {
+    if (e.beta == null) return;
+    got = true;
+    const v = camRay(e.alpha || 0, e.beta, e.gamma || 0);
+    // suavizado para que el punto no tiemble
+    ray = ray ? { x: ray.x * 0.75 + v.x * 0.25, y: ray.y * 0.75 + v.y * 0.25, z: ray.z * 0.75 + v.z * 0.25 } : v;
+    const now = performance.now(); if (now - last < 60) return; last = now;
+    update();
+  };
+  window.addEventListener('deviceorientation', onOri);
+  setTimeout(() => { if (!got) msg('⚠️ No llegan datos de los sensores. Cierra (✕) y vuelve a pulsar Escanear aceptando el permiso de “movimiento y orientación”. Si lo denegaste: borra los datos de la web en Ajustes › Safari › Avanzado.'); }, 2500);
+
+  function current() { const p = floorPt(ray); return p && snapPt(p); }
+  function update() {
+    const p = current();
+    if (!p) { $('#camDist').textContent = ''; msg('Inclina el móvil hacia el suelo'); drawMap(null); return; }
+    if (closed) $('#camDist').textContent = '';
+    else if (pts.length) $('#camDist').textContent = fmt(len(sub(p, pts[pts.length - 1]))) + (nearFirst(p) ? ' · cerrar' : '');
+    else $('#camDist').textContent = 'a ' + fmt(len(p)) + ' de ti';
+    drawMap(p);
+  }
+  function drawMap(p) {
+    const c = $('#camMap'), g = c.getContext('2d'), W = c.width;
+    g.clearRect(0, 0, W, W);
+    const all = [...pts, ...(p ? [p] : []), { x: 0, y: 0 }];
+    const R = Math.max(2, ...all.map((q) => Math.max(Math.abs(q.x), Math.abs(q.y)))) * 1.15, k = W / 2 / R;
+    const S = (q) => [W / 2 + q.x * k, W / 2 + q.y * k];
+    g.fillStyle = '#ffd33d'; g.beginPath(); g.arc(W / 2, W / 2, 6, 0, 7); g.fill(); // tú
+    g.strokeStyle = '#fff'; g.lineWidth = 4; g.beginPath();
+    pts.forEach((q, i) => (i ? g.lineTo(...S(q)) : g.moveTo(...S(q)))); if (closed) g.closePath(); g.stroke();
+    if (p && pts.length && !closed) { g.setLineDash([8, 6]); g.strokeStyle = '#ffd33d'; g.beginPath(); g.moveTo(...S(pts[pts.length - 1])); g.lineTo(...S(p)); g.stroke(); g.setLineDash([]); }
+    g.fillStyle = '#1f6feb'; pts.forEach((q) => { g.beginPath(); g.arc(...S(q), 7, 0, 7); g.fill(); });
+    if (p && !closed) { g.fillStyle = '#ffd33d'; g.beginPath(); g.arc(...S(p), 5, 0, 7); g.fill(); }
+  }
+  const btns = () => { $('#camUndo').disabled = !pts.length; $('#camClose').disabled = pts.length < 3; };
+
+  $('#camAdd').onclick = () => {
+    if (closed) return; const p = current(); if (!p) return;
+    if (nearFirst(p)) { closed = true; msg('Habitación cerrada ✓ Pulsa ✓ para guardarla'); update(); btns(); return; }
+    pts.push(p); navigator.vibrate?.(30); btns(); update();
+    msg(pts.length === 1 ? 'Sin moverte del sitio, apunta a la siguiente esquina (en orden)' : 'Sigue con la siguiente esquina. Vuelve a la primera para cerrar.');
+  };
+  $('#camUndo').onclick = () => { if (closed) closed = false; else pts.pop(); btns(); update(); };
+  $('#camHeight').onclick = async () => {
+    const ok = await openDlg('Altura del móvil', `<p class="muted">Distancia del suelo a la cámara mientras escaneas. Sostén el móvil siempre a la misma altura (p. ej. a la altura del pecho).</p>
+      <label>Altura (m) <input id="dH" type="number" step="0.01" value="${camH.toFixed(2)}"></label>`);
+    if (ok && num('#dH') > 0.3) { camH = num('#dH'); localStorage.setItem('planoar.camH', camH); hBtn(); update(); }
+  };
+  $('#camCal').onclick = async () => {
+    const v = ray; if (!v || v.z > -0.05) { alert('Apunta primero la cruz a un punto del suelo.'); return; }
+    const ok = await openDlg('Calibrar altura', `<p class="muted">Apunta la cruz a un punto del suelo cuya distancia hasta tus pies conozcas (mídela con un metro) y escríbela. La app ajusta la altura y las medidas serán más precisas.</p>
+      <label>Distancia real hasta ese punto (m) <input id="dD" type="number" step="0.01" value="2.00"></label>`, 'Calibrar');
+    if (!ok || !(num('#dD') > 0.2)) return;
+    camH = num('#dD') * -v.z / Math.hypot(v.x, v.y); localStorage.setItem('planoar.camH', camH); hBtn(); update();
+  };
+  function stop() {
+    window.removeEventListener('deviceorientation', onOri);
+    stream.getTracks().forEach((t) => t.stop()); video.srcObject = null; ov.hidden = true;
+  }
+  $('#camExit').onclick = stop;
+  $('#camClose').onclick = async () => {
+    if (pts.length < 3) return;
+    let P = pts.map((p) => ({ ...p }));
+    stop();
+    if ($('#camSnap').checked) P = orthogonalize(P);
+    const ok = await openDlg('Guardar habitación', `
+      <label>Nombre <input id="dName" value="Habitación ${project.rooms.length + 1}" list="rn3"></label>
+      <datalist id="rn3">${['Salón', 'Cocina', 'Dormitorio', 'Baño', 'Pasillo', 'Recibidor', 'Terraza', 'Despacho'].map((n) => `<option value="${n}">`).join('')}</datalist>
+      <label>Altura del techo (m) <input id="dH" type="number" step="0.01" value="2.50"></label>
+      <p class="muted" style="font-size:13px">Consejo: luego toca cada pared y corrige su longitud con un metro o láser para más precisión.</p>`, 'Guardar');
+    if (!ok) return;
+    const minX = Math.min(...P.map((p) => p.x)), minY = Math.min(...P.map((p) => p.y)), o = freeSpot(0);
+    const r = newRoom(P.map((p) => ({ x: p.x - minX + o.x, y: p.y - minY + o.y })), $('#dName').value);
+    r.height = num('#dH') || 2.5; touch(); fit(); render();
+  };
+  btns();
+  msg('Quédate en el centro de la habitación. Apunta la cruz a una esquina del suelo y pulsa ＋');
+  update();
 }
 
 // ---------------------------------------------------------------- PWA

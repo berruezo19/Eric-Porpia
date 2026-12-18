@@ -76,6 +76,28 @@
   <button id="arExit" class="ar-exit">✕</button>
 </div>
 
+<!-- ============ CÁMARA + SENSORES (iPhone) ============ -->
+<div id="camOverlay" hidden>
+  <video id="camVideo" playsinline muted autoplay></video>
+  <div class="cross"><span></span></div>
+  <canvas id="camMap" width="240" height="240"></canvas>
+  <div class="ar-top">
+    <div id="camMsg" class="ar-msg"></div>
+    <div id="camDist" class="ar-dist"></div>
+  </div>
+  <div class="cam-opts">
+    <button id="camHeight" class="cam-chip">📱 Altura 1,40 m</button>
+    <button id="camCal" class="cam-chip">🎯 Calibrar</button>
+    <label class="cam-chip"><input type="checkbox" id="camSnap" checked> Ángulos rectos</label>
+  </div>
+  <div class="ar-bottom">
+    <button id="camUndo" class="ar-btn small">↶</button>
+    <button id="camAdd" class="ar-btn add">＋</button>
+    <button id="camClose" class="ar-btn small">✓</button>
+  </div>
+  <button id="camExit" class="ar-exit">✕</button>
+</div>
+
 <!-- ============ DIÁLOGOS ============ -->
 <dialog id="dlg">
   <form method="dialog" id="dlgForm">
